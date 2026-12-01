@@ -56,6 +56,7 @@ pub struct NetworkManager {
     ewma_alpha: f64,
     default_per_adapter_cap: u32,
     state: Mutex<NetState>,
+    hw_scan_lock: Mutex<()>,
 }
 
 impl NetworkManager {
@@ -74,6 +75,7 @@ impl NetworkManager {
                 cached_hw: Vec::new(),
                 last_hw_scan: None,
             }),
+            hw_scan_lock: Mutex::new(()),
         }
     }
 
@@ -167,17 +169,22 @@ impl NetworkManager {
 
     pub fn get_available_adapters(&self) -> Vec<NetworkAdapter> {
         let now = Instant::now();
-        let mut st = self.state.lock();
-        let refresh = st
-            .last_hw_scan
-            .map(|t| now.duration_since(t).as_secs_f64() >= 2.0)
-            .unwrap_or(true);
+        let needs_refresh = {
+            let st = self.state.lock();
+            st.last_hw_scan
+                .map(|t| now.duration_since(t).as_secs_f64() >= 2.0)
+                .unwrap_or(true)
+        };
 
-        if refresh {
-            st.cached_hw = Self::scan_hardware();
-            st.last_hw_scan = Some(now);
+        if needs_refresh {
+            let _scan_guard = self.hw_scan_lock.lock();
+            let scanned = Self::scan_hardware();
+            let mut st = self.state.lock();
+            st.cached_hw = scanned;
+            st.last_hw_scan = Some(Instant::now());
         }
 
+        let mut st = self.state.lock();
         let hw = st.cached_hw.clone();
         let mut adapters = Vec::with_capacity(hw.len());
 
@@ -237,8 +244,8 @@ impl NetworkManager {
         adapters
     }
 
-    fn classify_adapter(name: &str, ip: &str) -> String {
-        let lower = name.to_lowercase();
+    fn classify_adapter(name_and_desc: &str, ip: &str) -> String {
+        let lower = name_and_desc.to_lowercase();
         if lower.contains("wi-fi")
             || lower.contains("wifi")
             || lower.contains("wireless")
@@ -247,6 +254,7 @@ impl NetworkManager {
         {
             "Wi-Fi".to_string()
         } else if lower.contains("tether")
+            || lower.contains("remote ndis")
             || lower.contains("rndis")
             || lower.contains("ncm")
             || lower.contains("usb")
@@ -263,8 +271,8 @@ impl NetworkManager {
         }
     }
 
-    fn is_virtual(name: &str, ip: &str) -> bool {
-        let lower = name.to_lowercase();
+    fn is_virtual(name_and_desc: &str, ip: &str) -> bool {
+        let lower = name_and_desc.to_lowercase();
         if VIRTUAL_KEYWORDS.iter().any(|k| lower.contains(k)) || lower == "lo" {
             return true;
         }
@@ -333,6 +341,16 @@ impl NetworkManager {
                         } else {
                             String::new()
                         };
+                        let desc = if !ad.Description.is_null() {
+                            ad.Description.to_string().unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let match_text = if desc.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{name} {desc}")
+                        };
                         // Skip software loopback (24) and virtual tunnel/VPN adapters (131)
                         if ad.IfType == 24 || ad.IfType == 131 {
                             ptr = ad.Next;
@@ -351,8 +369,8 @@ impl NetworkManager {
                                 let sa = &*(u.Address.lpSockaddr as *const SOCKADDR_IN);
                                 let ip = std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.S_un.S_addr))
                                     .to_string();
-                                if !Self::is_virtual(&name, &ip) {
-                                    let friendly = Self::classify_adapter(&name, &ip);
+                                if !Self::is_virtual(&match_text, &ip) {
+                                    let friendly = Self::classify_adapter(&match_text, &ip);
                                     out.push((name.clone(), ip, is_up, has_gw, friendly));
                                 }
                             }
@@ -388,15 +406,42 @@ impl NetworkManager {
         quotas
     }
 
+    /// Filters out adapters that are <10% of the fastest measured adapter (>= 2 MB/s),
+    /// preventing ultra-slow secondary links (e.g., 0.5 MB/s tether) from dragging fast downloads.
+    pub fn filter_fast_adapters(active: Vec<NetworkAdapter>) -> Vec<NetworkAdapter> {
+        if active.len() <= 1 {
+            return active;
+        }
+        let fastest = active
+            .iter()
+            .map(|a| a.ewma_speed_bytes)
+            .fold(0.0_f64, f64::max);
+        if fastest < 2.0 * 1024.0 * 1024.0 {
+            return active;
+        }
+        let threshold = fastest * 0.10;
+        let fast: Vec<NetworkAdapter> = active
+            .iter()
+            .filter(|a| a.ewma_speed_bytes == 0.0 || a.ewma_speed_bytes >= threshold)
+            .cloned()
+            .collect();
+        if fast.is_empty() {
+            active
+        } else {
+            fast
+        }
+    }
+
     pub fn get_best_available_adapter(&self, total_target_concurrency: u32) -> Option<NetworkAdapter> {
         let all = self.get_available_adapters();
-        let mut active: Vec<NetworkAdapter> = all
+        let raw_active: Vec<NetworkAdapter> = all
             .into_iter()
             .filter(|a| a.is_enabled && a.is_up)
             .collect();
-        if active.is_empty() {
+        if raw_active.is_empty() {
             return None;
         }
+        let mut active = Self::filter_fast_adapters(raw_active);
         let quotas = self.calculate_adaptive_quotas(total_target_concurrency, &active);
         active.sort_by(|a, b| {
             let a_head = a.max_concurrency_cap > a.active_connections;
@@ -424,14 +469,19 @@ impl NetworkManager {
     }
 
     pub fn allocate_segments_to_adapters(&self, segment_count: usize, strategy: &str) -> Vec<Option<NetworkAdapter>> {
-        let active: Vec<NetworkAdapter> = self
+        let raw_active: Vec<NetworkAdapter> = self
             .get_available_adapters()
             .into_iter()
             .filter(|a| a.is_enabled && a.is_up)
             .collect();
-        if active.is_empty() {
+        if raw_active.is_empty() {
             return vec![None; segment_count];
         }
+        let mut active = if strategy == "equal" || strategy == "primary" {
+            raw_active
+        } else {
+            Self::filter_fast_adapters(raw_active)
+        };
         if active.len() == 1 || strategy == "primary" {
             return vec![Some(active[0].clone()); segment_count];
         }
@@ -481,16 +531,28 @@ impl NetworkManager {
             let _ = &mut headroom;
         }
 
-        let map: HashMap<String, NetworkAdapter> = active
+        active.sort_by(|a, b| {
+            b.ewma_speed_bytes
+                .total_cmp(&a.ewma_speed_bytes)
+                .then_with(|| a.ip_address.cmp(&b.ip_address))
+        });
+
+        let mut quotas_vec: Vec<usize> = active
             .iter()
-            .map(|a| (a.ip_address.clone(), a.clone()))
+            .map(|a| *quotas.get(&a.ip_address).unwrap_or(&0))
             .collect();
         let mut res = Vec::with_capacity(segment_count);
-        for (ip, count) in quotas {
-            if let Some(ad) = map.get(&ip) {
-                for _ in 0..count {
+        while res.len() < segment_count {
+            let mut progressed = false;
+            for (idx, ad) in active.iter().enumerate() {
+                if quotas_vec[idx] > 0 && res.len() < segment_count {
                     res.push(Some(ad.clone()));
+                    quotas_vec[idx] -= 1;
+                    progressed = true;
                 }
+            }
+            if !progressed {
+                break;
             }
         }
         while res.len() < segment_count {
@@ -498,5 +560,49 @@ impl NetworkManager {
         }
         res.truncate(segment_count);
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_usb_rndis_and_virtual() {
+        assert_eq!(
+            NetworkManager::classify_adapter("Ethernet 3 Remote NDIS Compatible Device #2", "10.31.190.159"),
+            "USB Tethering"
+        );
+        assert_eq!(
+            NetworkManager::classify_adapter("Wi-Fi Intel(R) Wi-Fi 6 AX203", "10.215.196.88"),
+            "Wi-Fi"
+        );
+        assert!(NetworkManager::is_virtual("Ethernet Tailscale Tunnel", "100.64.0.1"));
+    }
+
+    #[test]
+    fn test_filter_fast_adapters_suppresses_slow_tether() {
+        let mk = |ip: &str, ewma_mb: f64| NetworkAdapter {
+            name: ip.to_string(),
+            ip_address: ip.to_string(),
+            is_up: true,
+            has_gateway: true,
+            speed_mbps: 1000,
+            friendly_type: "Test".to_string(),
+            is_enabled: true,
+            current_speed_bytes: ewma_mb * 1024.0 * 1024.0,
+            ewma_speed_bytes: ewma_mb * 1024.0 * 1024.0,
+            active_connections: 0,
+            max_concurrency_cap: 4,
+            allocated_slots: 4,
+            bandwidth_share_pct: 0.0,
+        };
+        let filtered = NetworkManager::filter_fast_adapters(vec![
+            mk("172.39.2.179", 19.0),
+            mk("10.215.196.88", 19.0),
+            mk("10.31.190.159", 0.5),
+        ]);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().all(|a| a.ip_address != "10.31.190.159"));
     }
 }

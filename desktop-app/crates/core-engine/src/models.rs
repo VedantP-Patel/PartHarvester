@@ -127,6 +127,7 @@ pub struct AppSettings {
     pub bonding_strategy: String,
     pub work_stealing_enabled: bool,
     pub auto_extract: bool,
+    pub extract_dir: String,
     pub delete_archive_after_extract: bool,
     pub auto_resume_on_start: bool,
     pub auto_retry_failed: bool,
@@ -156,6 +157,7 @@ impl Default for AppSettings {
             bonding_strategy: "ewma".to_string(),
             work_stealing_enabled: true,
             auto_extract: true,
+            extract_dir: String::new(),
             delete_archive_after_extract: false,
             auto_resume_on_start: true,
             auto_retry_failed: true,
@@ -196,7 +198,8 @@ pub struct SequenceGroup {
     pub task_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct TelemetryMetrics {
     pub total_speed_bytes_sec: f64,
     pub total_downloaded_bytes: u64,
@@ -207,6 +210,10 @@ pub struct TelemetryMetrics {
     pub failed_downloads: usize,
     pub auto_tune_enabled: bool,
     pub auto_tune_profile: String,
+    pub disk_free_bytes: u64,
+    pub disk_required_bytes: u64,
+    pub extract_disk_free_bytes: u64,
+    pub cf_challenge_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

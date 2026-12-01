@@ -11,6 +11,7 @@
     bonding_strategy: string;
     work_stealing_enabled: boolean;
     auto_extract: boolean;
+    extract_dir: string;
     delete_archive_after_extract: boolean;
     auto_resume_on_start: boolean;
     auto_retry_failed: boolean;
@@ -45,6 +46,11 @@
   async function browse() {
     const picked = await onBrowseFolder();
     if (picked) draft.download_dir = picked;
+  }
+
+  async function browseExtract() {
+    const picked = await onBrowseFolder();
+    if (picked) draft.extract_dir = picked;
   }
 </script>
 
@@ -129,6 +135,13 @@
             <div class="dir-row">
               <input type="text" bind:value={draft.download_dir} />
               <button class="btn btn-secondary btn-sm" onclick={browse}>Browse...</button>
+            </div>
+          </div>
+          <div class="field">
+            <span>Extraction Output Directory (Optional, Cross-Drive Supported)</span>
+            <div class="dir-row">
+              <input type="text" bind:value={draft.extract_dir} placeholder="Same folder as archives (default)" />
+              <button class="btn btn-secondary btn-sm" onclick={browseExtract}>Browse...</button>
             </div>
           </div>
           <label class="toggle-row">

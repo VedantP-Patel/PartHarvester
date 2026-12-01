@@ -94,6 +94,10 @@
       failed_downloads: number;
       auto_tune_enabled: boolean;
       auto_tune_profile: string;
+      disk_free_bytes: number;
+      disk_required_bytes: number;
+      extract_disk_free_bytes: number;
+      cf_challenge_url?: string | null;
     };
     settings: AppSettings;
   }
@@ -116,6 +120,10 @@
       failed_downloads: 0,
       auto_tune_enabled: true,
       auto_tune_profile: 'Auto: Probing...',
+      disk_free_bytes: 0,
+      disk_required_bytes: 0,
+      extract_disk_free_bytes: 0,
+      cf_challenge_url: null,
     },
     settings: {
       download_dir: '',
@@ -129,6 +137,7 @@
       bonding_strategy: 'ewma',
       work_stealing_enabled: true,
       auto_extract: true,
+      extract_dir: '',
       delete_archive_after_extract: false,
       auto_resume_on_start: true,
       auto_retry_failed: true,
@@ -363,6 +372,7 @@
   onMount(() => {
     let prevActive = 0;
     let unlisten: (() => void) | null = null;
+    let lastEventTs = 0;
 
     (async () => {
       await refreshStatus();
@@ -373,6 +383,7 @@
       try {
         unlisten = await listen<TelemetrySnapshot>('telemetry', async (event) => {
           const next = event.payload;
+          lastEventTs = Date.now();
           if (prevActive > 0 && next.metrics.active_downloads === 0 && next.metrics.completed_downloads > 0) {
             try {
               let granted = await isPermissionGranted();
@@ -390,14 +401,18 @@
           }
           prevActive = next.metrics.active_downloads;
           snap = next;
-          speedHistory = [...speedHistory.slice(-59), next.metrics.total_speed_bytes_sec];
+          speedHistory = [...speedHistory.slice(-199), next.metrics.total_speed_bytes_sec];
         });
       } catch {}
     })();
 
-    const pollTimer = setInterval(refreshStatus, 400);
+    const fallbackTimer = setInterval(() => {
+      if (Date.now() - lastEventTs > 1500) {
+        refreshStatus();
+      }
+    }, 1500);
     return () => {
-      clearInterval(pollTimer);
+      clearInterval(fallbackTimer);
       if (unlisten) unlisten();
     };
   });
@@ -439,6 +454,30 @@
       <strong>TurboBond Hand-Off:</strong>
       <span>{latestHandoff.filename}</span>
       <code>{latestHandoff.from_adapter}</code> ➔ <code>{latestHandoff.to_adapter}</code>
+    </div>
+  {/if}
+
+  {#if snap.metrics.disk_free_bytes > 0 && snap.metrics.disk_required_bytes > snap.metrics.disk_free_bytes}
+    <div class="handoff-banner warn-banner">
+      <strong>Low Disk Space Warning:</strong>
+      <span>
+        Need ~{formatBytes(snap.metrics.disk_required_bytes)} (download + extract), only {formatBytes(snap.metrics.disk_free_bytes)} free.
+        Set an alternate Extraction Output Directory in Settings or enable Delete Archives After Extraction.
+      </span>
+      <button class="btn btn-secondary btn-sm" onclick={() => settingsOpen = true}>Open Settings</button>
+    </div>
+  {/if}
+
+  {#if snap.metrics.cf_challenge_url}
+    <div class="handoff-banner cf-banner">
+      <strong>Cloudflare Challenge Detected:</strong>
+      <span>Host requires browser verification before links can be resolved.</span>
+      <button class="btn btn-primary btn-sm" onclick={() => invoke('open_cf_verify', { url: snap.metrics.cf_challenge_url }).catch((e) => addToast(String(e), 'error'))}>
+        Verify in Browser
+      </button>
+      <button class="btn btn-secondary btn-sm" onclick={() => invoke<number>('capture_cf_cookies', { url: snap.metrics.cf_challenge_url }).then((n) => { addToast(`Applied ${n} session cookies and retried failed parts.`, 'success'); refreshStatus(); }).catch((e) => addToast(String(e), 'warning'))}>
+        Apply Cookies &amp; Retry
+      </button>
     </div>
   {/if}
 
@@ -741,7 +780,9 @@
   .speed-val { color: var(--accent-cyan-light); font-weight: 700; min-width: 78px; text-align: right; }
   .conn-pill { display: flex; align-items: center; gap: 6px; font-size: 11px; background: var(--bg-elevated); border: 1px solid var(--border-default); padding: 4px 10px; border-radius: 9999px; }
   .conn-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-emerald-light); }
-  .handoff-banner { background: var(--bg-elevated); border: 1px solid var(--accent-amber); border-radius: var(--radius-md); padding: 6px 12px; display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .handoff-banner { background: var(--bg-elevated); border: 1px solid var(--accent-amber); border-radius: var(--radius-md); padding: 6px 12px; display: flex; align-items: center; gap: 8px; font-size: 12px; flex-wrap: wrap; }
+  .warn-banner { border-color: var(--accent-rose-light); }
+  .cf-banner { border-color: var(--accent-cyan-light); justify-content: space-between; }
   .top-grid { display: grid; grid-template-columns: 55fr 45fr; gap: 10px; }
   .bonding-card, .ingest-card { display: flex; flex-direction: column; gap: 8px; }
   .section-head { display: flex; justify-content: space-between; align-items: center; }

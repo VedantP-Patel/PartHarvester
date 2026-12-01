@@ -167,14 +167,45 @@ impl SqliteStore {
 
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM tasks", [])?;
+
+        // Incremental sync instead of DELETE FROM tasks (which triggered ON DELETE CASCADE on task_intervals!)
+        let keep_ids: std::collections::HashSet<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        let existing_ids: Vec<String> = {
+            let mut q = tx.prepare("SELECT id FROM tasks")?;
+            let mapped = q.query_map([], |r| r.get::<_, String>(0))?;
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+        if !existing_ids.is_empty() {
+            let mut del_stmt = tx.prepare("DELETE FROM tasks WHERE id = ?1")?;
+            for eid in existing_ids {
+                if !keep_ids.contains(eid.as_str()) {
+                    del_stmt.execute(params![eid])?;
+                }
+            }
+        }
+
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO tasks (
                     id, original_url, direct_url, filename, file_size, downloaded_bytes,
                     status, destination_dir, priority, retries, supports_range,
                     error_message, assigned_adapter, sort_order, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                    original_url = excluded.original_url,
+                    direct_url = excluded.direct_url,
+                    filename = excluded.filename,
+                    file_size = excluded.file_size,
+                    downloaded_bytes = excluded.downloaded_bytes,
+                    status = excluded.status,
+                    destination_dir = excluded.destination_dir,
+                    priority = excluded.priority,
+                    retries = excluded.retries,
+                    supports_range = excluded.supports_range,
+                    error_message = excluded.error_message,
+                    assigned_adapter = excluded.assigned_adapter,
+                    sort_order = excluded.sort_order,
+                    updated_at = excluded.updated_at",
             )?;
             for (idx, t) in tasks.iter().enumerate() {
                 let status_str = serde_json::to_string(&t.status)
@@ -201,6 +232,13 @@ impl SqliteStore {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn checkpoint_wal(&self, truncate: bool) -> rusqlite::Result<()> {
+        let conn = self.conn.lock();
+        let mode = if truncate { "TRUNCATE" } else { "PASSIVE" };
+        conn.execute_batch(&format!("PRAGMA wal_checkpoint({mode});"))?;
         Ok(())
     }
 
@@ -323,5 +361,10 @@ mod tests {
 
         store.save_task_intervals("t1", &[(0, 511)]).unwrap();
         assert_eq!(store.load_task_intervals("t1"), vec![(0, 511)]);
+
+        // Re-saving tasks must preserve existing task_intervals (no ON DELETE CASCADE wipe)
+        store.save_tasks(&tasks).unwrap();
+        assert_eq!(store.load_task_intervals("t1"), vec![(0, 511)]);
+        store.checkpoint_wal(true).unwrap();
     }
 }

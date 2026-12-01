@@ -10,7 +10,10 @@ use regex::Regex;
 use serde_json::Value;
 use sha2::Sha256;
 use std::io::Read;
+use std::sync::LazyLock;
 use url::Url;
+
+static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s'"<>]+"#).unwrap());
 
 pub fn is_privatebin_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw.trim()) else {
@@ -139,10 +142,9 @@ pub fn decrypt_privatebin_payload(paste_data: &Value, key_base58: &str) -> Resul
 
 pub fn extract_links_from_text(text: &str) -> Vec<String> {
     let unescaped = html_escape::decode_html_entities(text).replace(r"\/", "/");
-    let re = Regex::new(r#"https?://[^\s'"<>]+"#).unwrap();
     let mut cleaned = Vec::new();
 
-    for m in re.find_iter(&unescaped) {
+    for m in URL_RE.find_iter(&unescaped) {
         let mut link = m
             .as_str()
             .trim_end_matches(&['.', ',', ';', '>', '*', '_', '`', '~', ']'][..])

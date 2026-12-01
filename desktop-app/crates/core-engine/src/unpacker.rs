@@ -5,20 +5,25 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+static PART_PATTERNS: LazyLock<[Regex; 4]> = LazyLock::new(|| {
+    [
+        Regex::new(r"(?i)^(?P<prefix>.+?)[_.\-]part(?P<idx>\d+)\.(?P<ext>rar|exe)$").unwrap(),
+        Regex::new(r"(?i)^(?P<prefix>.+?)\.(?P<ext>7z|rar)\.(?P<idx>\d{3})$").unwrap(),
+        Regex::new(r"(?i)^(?P<prefix>.+?)\.r(?P<idx>\d{2})$").unwrap(),
+        Regex::new(r"(?i)^(?P<prefix>fg)[_.\-](?P<idx>\d+)\.(?P<ext>bin)$").unwrap(),
+    ]
+});
+static PCT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d{1,3})%").unwrap());
 
 pub struct ArchiveExtractor;
 
 impl ArchiveExtractor {
     pub fn match_part_sequence(filename: &str) -> Option<(String, usize, String)> {
-        let patterns = [
-            Regex::new(r"(?i)^(?P<prefix>.+?)[_.\-]part(?P<idx>\d+)\.(?P<ext>rar|exe)$").unwrap(),
-            Regex::new(r"(?i)^(?P<prefix>.+?)\.(?P<ext>7z|rar)\.(?P<idx>\d{3})$").unwrap(),
-            Regex::new(r"(?i)^(?P<prefix>.+?)\.r(?P<idx>\d{2})$").unwrap(),
-            Regex::new(r"(?i)^(?P<prefix>fg)[_.\-](?P<idx>\d+)\.(?P<ext>bin)$").unwrap(),
-        ];
-        for re in patterns {
+        for re in PART_PATTERNS.iter() {
             if let Some(caps) = re.captures(filename) {
                 let prefix = caps.name("prefix")?.as_str().to_string();
                 let idx: usize = caps.name("idx")?.as_str().parse().ok()?;
@@ -94,9 +99,8 @@ impl ArchiveExtractor {
     }
 
     pub fn parse_7z_progress(chunk: &str) -> Option<f32> {
-        let re = Regex::new(r"(\d{1,3})%").unwrap();
         let mut last = None;
-        for cap in re.captures_iter(chunk) {
+        for cap in PCT_RE.captures_iter(chunk) {
             if let Ok(pct) = cap[1].parse::<f32>() {
                 if pct <= 100.0 {
                     last = Some(pct);
@@ -130,6 +134,33 @@ impl ArchiveExtractor {
         }
 
         tokio::fs::create_dir_all(&output_dir).await?;
+
+        let total_archive_bytes: u64 = part_files
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        if total_archive_bytes > 0 {
+            if let Ok(free) = platform::available_disk_space(&output_dir) {
+                if free < total_archive_bytes {
+                    let msg = format!(
+                        "Insufficient disk space in {} (need at least {:.2} GB for extraction, available {:.2} GB)",
+                        output_dir.display(),
+                        total_archive_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        free as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                    let failed_job = ExtractionJob {
+                        group_key: group_id,
+                        status: "FAILED".to_string(),
+                        progress_pct: 0.0,
+                        archive_path: archive_path.to_string_lossy().to_string(),
+                        output_dir: output_dir.to_string_lossy().to_string(),
+                        error: Some(msg.clone()),
+                    };
+                    on_progress(failed_job);
+                    return Err(anyhow!(msg));
+                }
+            }
+        }
 
         let mut job = ExtractionJob {
             group_key: group_id.clone(),
@@ -196,19 +227,32 @@ impl ArchiveExtractor {
             String::from_utf8_lossy(&err_buf).to_string()
         });
 
+        let mut stdout_tail = String::new();
         if let Some(ref mut so) = stdout {
             let mut buf = [0u8; 512];
+            let mut pending = String::new();
             loop {
                 let n = so.read(&mut buf).await.unwrap_or(0);
                 if n == 0 {
                     break;
                 }
                 let text = String::from_utf8_lossy(&buf[..n]);
-                if let Some(pct) = Self::parse_7z_progress(&text) {
+                pending.push_str(&text);
+                stdout_tail.push_str(&text);
+                if stdout_tail.len() > 2048 {
+                    let cut = stdout_tail.len() - 1024;
+                    stdout_tail.drain(..cut);
+                }
+                if let Some(pct) = Self::parse_7z_progress(&pending) {
                     if (pct - job.progress_pct).abs() >= 1.0 || pct >= 100.0 {
                         job.progress_pct = pct;
                         on_progress(job.clone());
                     }
+                }
+                if let Some(last_sep) = pending.rfind(['\r', '\n']) {
+                    pending.drain(..=last_sep);
+                } else if pending.len() > 256 {
+                    pending.drain(..pending.len() - 64);
                 }
             }
         }
@@ -229,8 +273,13 @@ impl ArchiveExtractor {
             }
             Ok(job)
         } else {
+            let err_src = if stderr_text.trim().is_empty() {
+                stdout_tail
+            } else {
+                stderr_text
+            };
             job.status = "FAILED".to_string();
-            job.error = Some(stderr_text.chars().rev().take(500).collect::<String>().chars().rev().collect());
+            job.error = Some(err_src.chars().rev().take(500).collect::<String>().chars().rev().collect());
             on_progress(job.clone());
             Err(anyhow!(
                 "Archive extraction failed: {}",

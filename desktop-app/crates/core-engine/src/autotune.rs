@@ -53,8 +53,6 @@ impl SmartAutoTuner {
         let mut st = self.state.lock();
         let prev = st.cooldown_until.get(ip).copied().unwrap_or(now);
         st.cooldown_until.insert(ip.to_string(), prev.max(until));
-        st.penalty_by_ip.insert(ip.to_string(), 5);
-        st.last_error_ts.insert(ip.to_string(), now);
     }
 
     pub fn get_cooldown_remaining(&self, ip: Option<&str>) -> f64 {
@@ -141,61 +139,60 @@ impl SmartAutoTuner {
         let mut total_sockets = 0u32;
         let mut total_speed = 0.0f64;
 
+        let fastest_mbps = active
+            .iter()
+            .map(|a| Self::adapter_speed_mbps(a))
+            .fold(0.0_f64, f64::max);
+        let mut fast_count = 0usize;
+
         for ad in &active {
             let ip = &ad.ip_address;
-            let cooling = st
-                .cooldown_until
-                .get(ip)
-                .map(|&u| u > now)
-                .unwrap_or(false);
-            let cap = if cooling {
-                Self::MIN_SOCKETS_PER_IP
+            let speed = Self::adapter_speed_mbps(ad);
+            let is_ultra_slow = fastest_mbps >= 2.0 && speed > 0.0 && speed < fastest_mbps * 0.10;
+            let target = if speed <= 0.1 {
+                if active.len() == 1 { 4 } else { 3 }
+            } else if speed < 2.0 {
+                if is_ultra_slow { 1 } else { 2 }
+            } else if speed < 8.0 {
+                if active.len() == 1 { 4 } else { 3 }
+            } else if speed < 20.0 {
+                if active.len() == 1 { 5 } else { 3 }
+            } else if speed < 45.0 {
+                if active.len() == 1 { 6 } else { 4 }
             } else {
-                let speed = Self::adapter_speed_mbps(ad);
-                let target = if speed <= 0.1 {
-                    if active.len() == 1 { 4 } else { 3 }
-                } else if speed < 2.0 {
-                    2
-                } else if speed < 8.0 {
-                    if active.len() == 1 { 4 } else { 3 }
-                } else if speed < 20.0 {
-                    if active.len() == 1 { 6 } else { 4 }
-                } else if speed < 45.0 {
-                    if active.len() == 1 { 7 } else { 5 }
-                } else {
-                    Self::BURST_MAX_SOCKETS_PER_IP
-                };
-
-                let mut penalty = *st.penalty_by_ip.get(ip).unwrap_or(&0);
-                if penalty > 0 {
-                    if let Some(&last_err) = st.last_error_ts.get(ip) {
-                        if now.duration_since(last_err).as_secs_f64() > 20.0 {
-                            penalty -= 1;
-                            st.penalty_by_ip.insert(ip.clone(), penalty);
-                            st.last_error_ts.insert(ip.clone(), now);
-                        }
-                    }
-                }
-                target.saturating_sub(penalty).max(Self::MIN_SOCKETS_PER_IP)
+                Self::BURST_MAX_SOCKETS_PER_IP
             };
 
+            let mut penalty = *st.penalty_by_ip.get(ip).unwrap_or(&0);
+            if penalty > 0 {
+                if let Some(&last_err) = st.last_error_ts.get(ip) {
+                    if now.duration_since(last_err).as_secs_f64() > 20.0 {
+                        penalty -= 1;
+                        st.penalty_by_ip.insert(ip.clone(), penalty);
+                        st.last_error_ts.insert(ip.clone(), now);
+                    }
+                }
+            }
+            let cap = target.saturating_sub(penalty).max(Self::MIN_SOCKETS_PER_IP);
             caps.insert(ip.clone(), cap);
-            total_sockets += cap;
-            total_speed += Self::adapter_speed_mbps(ad);
+            if !is_ultra_slow {
+                total_sockets += cap;
+                fast_count += 1;
+            }
+            total_speed += speed;
         }
 
+        let fast_nets = fast_count.max(1) as u32;
         let (concurrency, segments) = if total_sockets <= 2 {
             (1, total_sockets.max(1))
         } else if total_sockets <= 4 {
             (2, 2)
         } else if total_sockets <= 6 {
-            (2, 3)
-        } else if total_sockets <= 9 {
-            (3, 3)
+            (2, fast_nets.clamp(2, 3))
         } else {
-            let c = (total_sockets / 3).clamp(3, 6);
-            let s = (total_sockets / c).clamp(2, 6);
-            (c, s)
+            let segs = if fast_nets >= 2 { fast_nets.clamp(2, 4) } else { 3 };
+            let conc = (total_sockets / segs).clamp(2, 5);
+            (conc, segs)
         };
 
         let buffer_kb = if total_speed >= 25.0 {
@@ -235,5 +232,40 @@ impl SmartAutoTuner {
             .last_rec
             .as_ref()
             .map(|r| r.profile_label.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_cooldown_does_not_crush_stream_caps() {
+        let tuner = SmartAutoTuner::new(true);
+        tuner.register_cooldown(Some("172.39.2.179"), 45.0);
+        let mk = |ip: &str, mbps: f64| NetworkAdapter {
+            name: ip.to_string(),
+            ip_address: ip.to_string(),
+            is_up: true,
+            has_gateway: true,
+            speed_mbps: 1000,
+            friendly_type: "Test".to_string(),
+            is_enabled: true,
+            current_speed_bytes: mbps * 1024.0 * 1024.0,
+            ewma_speed_bytes: mbps * 1024.0 * 1024.0,
+            active_connections: 0,
+            max_concurrency_cap: 3,
+            allocated_slots: 3,
+            bandwidth_share_pct: 0.0,
+        };
+        let rec = tuner.evaluate(&[
+            mk("172.39.2.179", 19.0),
+            mk("10.215.196.88", 19.0),
+            mk("10.31.190.159", 0.5),
+        ]);
+        assert!(*rec.per_adapter_max_conns.get("172.39.2.179").unwrap() >= 3);
+        assert_eq!(*rec.per_adapter_max_conns.get("10.31.190.159").unwrap(), 1);
+        assert_eq!(rec.segments_per_file, 2);
+        assert!(rec.max_concurrency >= 2);
     }
 }

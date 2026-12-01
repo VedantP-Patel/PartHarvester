@@ -116,6 +116,65 @@ impl IntervalJournal {
         }
         slices
     }
+
+    /// Plans hole slices proportionally to per-adapter throughput weights.
+    pub fn plan_weighted_hole_slices(&self, weights: &[f64]) -> Vec<(u64, u64)> {
+        if weights.len() <= 1 {
+            return self.plan_hole_slices(weights.len().max(1));
+        }
+        let holes = self.missing_ranges();
+        if holes.is_empty() {
+            return Vec::new();
+        }
+        let total_missing: u64 = holes.iter().map(|&(s, e)| e - s + 1).sum();
+        let min_chunk = 256 * 1024u64;
+        if total_missing < min_chunk * (weights.len() as u64) {
+            return self.plan_hole_slices(weights.len());
+        }
+
+        let safe_weights: Vec<f64> = weights.iter().map(|&w| w.max(1.0)).collect();
+        let sum_w: f64 = safe_weights.iter().sum();
+        let mut budgets: Vec<u64> = Vec::with_capacity(safe_weights.len());
+        let mut assigned = 0u64;
+        for (i, &w) in safe_weights.iter().enumerate() {
+            if i + 1 == safe_weights.len() {
+                budgets.push(total_missing.saturating_sub(assigned).max(1));
+            } else {
+                let b = ((total_missing as f64) * (w / sum_w)).round() as u64;
+                let max_allow = total_missing.saturating_sub(assigned).saturating_sub((safe_weights.len() - 1 - i) as u64);
+                let b_clamped = b.clamp(min_chunk.min(max_allow.max(1)), max_allow.max(1));
+                budgets.push(b_clamped);
+                assigned += b_clamped;
+            }
+        }
+
+        let mut slices = Vec::new();
+        let mut b_idx = 0usize;
+        let mut b_rem = budgets[0];
+
+        for (h_start, h_end) in holes {
+            let mut cur = h_start;
+            while cur <= h_end {
+                let hole_rem = h_end - cur + 1;
+                if b_idx + 1 >= budgets.len() || hole_rem <= b_rem {
+                    slices.push((cur, h_end));
+                    b_rem = b_rem.saturating_sub(hole_rem);
+                    if b_rem == 0 && b_idx + 1 < budgets.len() {
+                        b_idx += 1;
+                        b_rem = budgets[b_idx];
+                    }
+                    break;
+                } else {
+                    let seg_end = cur + b_rem - 1;
+                    slices.push((cur, seg_end));
+                    cur = seg_end + 1;
+                    b_idx += 1;
+                    b_rem = budgets[b_idx];
+                }
+            }
+        }
+        slices
+    }
 }
 
 #[cfg(test)]
@@ -136,5 +195,19 @@ mod tests {
         j.add_range(200, 499);
         j.add_range(600, 999);
         assert!(j.is_complete());
+    }
+
+    #[test]
+    fn test_weighted_hole_slices_full_coverage() {
+        let size = 100 * 1024 * 1024;
+        let j = IntervalJournal::new(size);
+        let slices = j.plan_weighted_hole_slices(&[19.0, 1.0]);
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0].0, 0);
+        assert_eq!(slices[0].1 + 1, slices[1].0);
+        assert_eq!(slices[1].1, size - 1);
+        let len0 = slices[0].1 - slices[0].0 + 1;
+        let len1 = slices[1].1 - slices[1].0 + 1;
+        assert!(len0 > len1 * 10);
     }
 }

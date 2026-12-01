@@ -51,6 +51,68 @@ impl PositionalWriter {
     }
 }
 
+/// Returns available free bytes on the filesystem containing `path` (walking up to the nearest existing ancestor).
+pub fn available_disk_space(path: &Path) -> io::Result<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if let Some(parent) = probe.parent() {
+            if parent == probe {
+                break;
+            }
+            probe = parent.to_path_buf();
+        } else {
+            break;
+        }
+    }
+    if !probe.exists() {
+        probe = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail),
+                None,
+                None,
+            )
+            .map_err(|e| io::Error::other(format!("GetDiskFreeSpaceExW failed: {e}")))?;
+        }
+        Ok(free_avail)
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = probe;
+        Ok(u64::MAX)
+    }
+}
+
 /// Preallocates a sparse file of `size` bytes on Windows (NTFS FSCTL_SET_SPARSE) or Linux (`set_len`).
 pub fn preallocate_sparse_file(path: &Path, size: u64) -> io::Result<()> {
     if size == 0 {
@@ -58,6 +120,18 @@ pub fn preallocate_sparse_file(path: &Path, size: u64) -> io::Result<()> {
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        if !path.exists() {
+            if let Ok(free) = available_disk_space(parent) {
+                if free < size {
+                    return Err(io::Error::other(format!(
+                        "Insufficient disk space in {} (need {:.2} GB, available {:.2} GB)",
+                        parent.display(),
+                        size as f64 / (1024.0 * 1024.0 * 1024.0),
+                        free as f64 / (1024.0 * 1024.0 * 1024.0)
+                    )));
+                }
+            }
+        }
     }
 
     let exists = path.exists();
@@ -490,5 +564,13 @@ mod tests {
         let data = std::fs::read(&file_path).unwrap();
         assert_eq!(&data[0..5], b"START");
         assert_eq!(&data[1024..1029], b"HELLO");
+    }
+
+    #[test]
+    fn test_available_disk_space() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("nonexistent_subdir");
+        let free = available_disk_space(&nested).unwrap();
+        assert!(free > 0);
     }
 }

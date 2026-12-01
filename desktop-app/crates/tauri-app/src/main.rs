@@ -7,7 +7,7 @@ use core_engine::platform;
 use core_engine::unpacker::ArchiveExtractor;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 struct AppState {
     engine: Arc<DownloadEngine>,
@@ -130,13 +130,21 @@ async fn manual_extract(state: State<'_, AppState>, group_key: String) -> Result
         .ok_or_else(|| "First part missing".to_string())?;
     let first_file = PathBuf::from(&g.destination_dir).join(first_part);
     let clean_prefix = g.prefix.trim_matches(|c| c == '.' || c == '_' || c == '-');
-    let out_dir = PathBuf::from(&g.destination_dir).join(clean_prefix);
+    let (delete_after, extract_dir_override) = {
+        let s = state.engine.settings.lock();
+        (s.delete_archive_after_extract, s.extract_dir.trim().to_string())
+    };
+    let out_base = if extract_dir_override.is_empty() {
+        PathBuf::from(&g.destination_dir)
+    } else {
+        PathBuf::from(&extract_dir_override)
+    };
+    let out_dir = out_base.join(clean_prefix);
     let part_files: Vec<PathBuf> = tasks
         .iter()
         .filter(|t| g.task_ids.contains(&t.id))
         .map(|t| PathBuf::from(&t.destination_dir).join(&t.filename))
         .collect();
-    let delete_after = state.engine.settings.lock().delete_archive_after_extract;
 
     let jobs_arc = Arc::clone(&state.engine.extraction_jobs);
     let store_arc = Arc::clone(&state.engine.store);
@@ -164,6 +172,57 @@ async fn verify_sfv(sfv_path: String) -> Result<Vec<ChecksumResult>, String> {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_cf_verify(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let parsed = Url::parse(&url).map_err(|e| format!("Invalid URL: {e}"))?;
+    if let Some(win) = app.get_webview_window("cf_verify") {
+        let _ = win.navigate(parsed);
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(&app, "cf_verify", WebviewUrl::External(parsed))
+        .title("Verify Cloudflare Challenge — Then click 'Apply & Retry' in PartHarvester")
+        .inner_size(900.0, 700.0)
+        .build()
+        .map_err(|e| format!("Failed to open verification window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn capture_cf_cookies(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<usize, String> {
+    let parsed = Url::parse(&url).map_err(|e| format!("Invalid URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Missing host".to_string())?
+        .to_string();
+    let win = app
+        .get_webview_window("cf_verify")
+        .ok_or_else(|| "Verification window is not open. Click 'Verify in Browser' first.".to_string())?;
+    let cookies = win
+        .cookies_for_url(parsed)
+        .map_err(|e| format!("Failed to read browser cookies: {e}"))?;
+    if cookies.is_empty() {
+        return Err("No cookies found yet. Finish the Cloudflare check in the browser window first.".to_string());
+    }
+    let count = cookies.len();
+    let cookie_header = cookies
+        .into_iter()
+        .map(|c| format!("{}={}", c.name(), c.value()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    state
+        .engine
+        .link_mgr
+        .set_cf_session(&host, cookie_header, String::new());
+    let _ = win.close();
+    state.engine.retry_failed();
+    Ok(count)
 }
 
 fn resolve_data_dir() -> PathBuf {
@@ -207,7 +266,7 @@ fn main() {
 
     let eng_for_loop = Arc::clone(&engine);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState { engine })
@@ -231,6 +290,8 @@ fn main() {
             reveal_task_file,
             manual_extract,
             verify_sfv,
+            open_cf_verify,
+            capture_cf_cookies,
         ])
         .setup(move |app| {
             if let (Some(win), Some(icon)) = (
@@ -242,7 +303,7 @@ fn main() {
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     let snap = eng_for_loop.snapshot();
                     let _ = app_handle.emit("telemetry", &snap);
 
@@ -275,6 +336,16 @@ fn main() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    let mut shutdown_done = false;
+    app.run(move |app_handle, event| {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) && !shutdown_done {
+            shutdown_done = true;
+            if let Some(st) = app_handle.try_state::<AppState>() {
+                st.engine.shutdown();
+            }
+        }
+    });
 }

@@ -1,17 +1,27 @@
 use crate::privatebin::{
     decrypt_privatebin_payload, extract_links_from_text, is_privatebin_url, parse_privatebin_url,
 };
-use crate::utils::{sanitize_filename, urlencoding_decode};
+use crate::utils::{origin_referer, sanitize_filename, urlencoding_decode};
 use anyhow::{anyhow, Result};
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+
+static HX_POST_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"hx-post="([^"]+)""#).unwrap());
+static FF_DL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://dl\.fuckingfast\.co/dl/[^\s'"<>]+"#).unwrap());
+static DN_INPUT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<input[^>]*type=["']hidden["'][^>]*>"#).unwrap());
+static DN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)name=["']([^"']+)["']"#).unwrap());
+static DN_VAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)value=["']([^"']*)["']"#).unwrap());
+static DN_DIRECT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[a-zA-Z0-9.\-]+/d/[a-zA-Z0-9_\-]+/[^\s'"<>]+"#).unwrap());
+static MF_BTN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<a\b[^>]*\bhref=["'](https?://download\d*\.mediafire\.com/[^"']+)["'][^>]*>"#).unwrap());
 use tokio::sync::Semaphore;
 use url::Url;
+use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::redirect::Policy;
 use wreq::Client;
 use wreq_util::{Emulation, Platform, Profile};
@@ -23,8 +33,35 @@ pub struct ResolvedLink {
     pub file_size: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct CfSessionOverride {
+    pub cookie_header: String,
+    pub user_agent: String,
+    pub captured_at: Instant,
+}
+
+/// DNS resolver that keeps only IPv4 A records when sockets are bound to an IPv4 interface,
+/// preventing Windows Happy Eyeballs stalls across dual-stack adapters.
+#[derive(Clone, Default)]
+struct Ipv4OnlyResolver;
+
+impl Resolve for Ipv4OnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let addrs = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<_>> {
+                let iter = (host.as_str(), 0).to_socket_addrs()?;
+                Ok(iter.filter(|a| a.is_ipv4()).collect())
+            })
+            .await
+            .map_err(|e| anyhow!("DNS join error: {e}"))??;
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
 pub struct ClientPool {
-    clients: Mutex<HashMap<(Option<String>, Profile, bool), Client>>,
+    clients: Mutex<HashMap<(Option<String>, Profile, bool, bool), Client>>,
 }
 
 impl Default for ClientPool {
@@ -46,7 +83,31 @@ impl ClientPool {
         profile: Profile,
         follow_redirects: bool,
     ) -> Result<Client> {
-        let key = (interface_ip.map(|s| s.to_string()), profile, follow_redirects);
+        self.get_client_with_opts(interface_ip, profile, follow_redirects, false)
+    }
+
+    pub fn get_stream_client(
+        &self,
+        interface_ip: Option<&str>,
+        profile: Profile,
+        follow_redirects: bool,
+    ) -> Result<Client> {
+        self.get_client_with_opts(interface_ip, profile, follow_redirects, true)
+    }
+
+    fn get_client_with_opts(
+        &self,
+        interface_ip: Option<&str>,
+        profile: Profile,
+        follow_redirects: bool,
+        force_http1: bool,
+    ) -> Result<Client> {
+        let key = (
+            interface_ip.map(|s| s.to_string()),
+            profile,
+            follow_redirects,
+            force_http1,
+        );
         {
             let guard = self.clients.lock();
             if let Some(c) = guard.get(&key) {
@@ -65,7 +126,14 @@ impl ClientPool {
         let mut builder = Client::builder()
             .emulation(emu)
             .cookie_store(true)
-            .connect_timeout(Duration::from_secs(8));
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(6);
+
+        if force_http1 {
+            builder = builder.http1_only();
+        }
 
         if !follow_redirects {
             builder = builder.redirect(Policy::none());
@@ -73,7 +141,9 @@ impl ClientPool {
 
         if let Some(ip_str) = interface_ip {
             if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
-                builder = builder.local_address(IpAddr::V4(v4));
+                builder = builder
+                    .local_addresses(Some(v4), None)
+                    .dns_resolver(Ipv4OnlyResolver);
             }
         }
 
@@ -85,8 +155,11 @@ impl ClientPool {
     pub fn evict(&self, interface_ip: Option<&str>, profile: Profile) {
         let mut guard = self.clients.lock();
         let ip_opt = interface_ip.map(|s| s.to_string());
-        guard.remove(&(ip_opt.clone(), profile, true));
-        guard.remove(&(ip_opt, profile, false));
+        for f in [true, false] {
+            for h1 in [true, false] {
+                guard.remove(&(ip_opt.clone(), profile, f, h1));
+            }
+        }
     }
 }
 
@@ -95,11 +168,16 @@ pub struct LinkManager {
     rd_token: Mutex<Option<String>>,
     cache: Mutex<HashMap<(String, Option<String>), (Instant, ResolvedLink)>>,
     pre_resolving: Mutex<HashSet<(String, Option<String>)>>,
-    domain_sems: tokio::sync::Mutex<HashMap<(String, Option<String>), std::sync::Arc<Semaphore>>>,
+    domain_sems: tokio::sync::Mutex<HashMap<(String, Option<String>), Arc<Semaphore>>>,
+    domain_last_req: tokio::sync::Mutex<HashMap<(String, Option<String>), Instant>>,
+    cf_sessions: Mutex<HashMap<String, CfSessionOverride>>,
+    cf_challenge_url: Mutex<Option<(Instant, String)>>,
 }
 
 impl LinkManager {
     const CACHE_TTL: Duration = Duration::from_secs(900);
+    const DOMAIN_PACE: Duration = Duration::from_millis(550);
+    const CF_BANNER_TTL: Duration = Duration::from_secs(120);
 
     pub fn new(rd_token: Option<String>) -> Self {
         let clean = rd_token
@@ -111,7 +189,58 @@ impl LinkManager {
             cache: Mutex::new(HashMap::new()),
             pre_resolving: Mutex::new(HashSet::new()),
             domain_sems: tokio::sync::Mutex::new(HashMap::new()),
+            domain_last_req: tokio::sync::Mutex::new(HashMap::new()),
+            cf_sessions: Mutex::new(HashMap::new()),
+            cf_challenge_url: Mutex::new(None),
         }
+    }
+
+    pub fn set_cf_session(&self, domain: &str, cookie_header: String, user_agent: String) {
+        let host = domain.trim().to_ascii_lowercase();
+        if host.is_empty() || cookie_header.trim().is_empty() {
+            return;
+        }
+        self.cf_sessions.lock().insert(
+            host,
+            CfSessionOverride {
+                cookie_header,
+                user_agent,
+                captured_at: Instant::now(),
+            },
+        );
+        *self.cf_challenge_url.lock() = None;
+    }
+
+    pub fn get_cf_session(&self, url: &str) -> Option<CfSessionOverride> {
+        let host = Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+        let guard = self.cf_sessions.lock();
+        for (dom, sess) in guard.iter() {
+            if (host == *dom || host.ends_with(&format!(".{dom}")))
+                && sess.captured_at.elapsed() < Duration::from_secs(1800)
+            {
+                return Some(sess.clone());
+            }
+        }
+        None
+    }
+
+    pub fn record_cf_challenge(&self, url: &str) {
+        *self.cf_challenge_url.lock() = Some((Instant::now(), url.to_string()));
+    }
+
+    pub fn active_cf_challenge_url(&self) -> Option<String> {
+        let mut guard = self.cf_challenge_url.lock();
+        if let Some((ts, ref u)) = *guard {
+            if ts.elapsed() < Self::CF_BANNER_TTL {
+                return Some(u.clone());
+            }
+            *guard = None;
+        }
+        None
+    }
+
+    pub fn clear_cf_challenge(&self) {
+        *self.cf_challenge_url.lock() = None;
     }
 
     pub fn set_rd_token(&self, token: &str) {
@@ -220,6 +349,55 @@ impl LinkManager {
             .clone()
     }
 
+    async fn pace_domain(&self, netloc: &str, interface: Option<&str>) {
+        let key = (netloc.to_string(), interface.map(|s| s.to_string()));
+        let sleep_dur = {
+            let mut guard = self.domain_last_req.lock().await;
+            let now = Instant::now();
+            let sleep_for = guard
+                .get(&key)
+                .and_then(|&last| Self::DOMAIN_PACE.checked_sub(now.saturating_duration_since(last)))
+                .unwrap_or(Duration::ZERO);
+            guard.insert(key, now + sleep_for);
+            sleep_for
+        };
+        if !sleep_dur.is_zero() {
+            tokio::time::sleep(sleep_dur).await;
+        }
+    }
+
+    pub async fn pre_resolve_batch(
+        self: &Arc<Self>,
+        urls: Vec<String>,
+        interface: Option<String>,
+        max_ahead: usize,
+    ) {
+        if self.active_cf_challenge_url().is_some() {
+            return;
+        }
+        let mut spawned = 0usize;
+        for url in urls {
+            if spawned >= max_ahead {
+                break;
+            }
+            let iface_ref = interface.as_deref();
+            if !self.try_mark_preresolving(&url, iface_ref) {
+                continue;
+            }
+            spawned += 1;
+            let mgr = Arc::clone(self);
+            let iface_c = interface.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(18),
+                    mgr.resolve_link(&url, iface_c.as_deref(), false),
+                )
+                .await;
+                mgr.unmark_preresolving(&url, iface_c.as_deref());
+            });
+        }
+    }
+
     pub async fn resolve_link(
         &self,
         url: &str,
@@ -236,6 +414,7 @@ impl LinkManager {
         let netloc = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         let sem = self.domain_semaphore(&netloc, interface).await;
         let _permit = sem.acquire().await?;
+        self.pace_domain(&netloc, interface).await;
 
         let res = if self.rd_configured()
             && (netloc.contains("1fichier.com") || netloc.contains("rapidgator.net"))
@@ -330,6 +509,20 @@ impl LinkManager {
         Err(anyhow!("Real-Debrid rate limit exceeded"))
     }
 
+    fn is_cloudflare_challenge(code: u16, cf_mitigated: Option<&str>, body: &str) -> bool {
+        if cf_mitigated
+            .map(|v| v.eq_ignore_ascii_case("challenge"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let head = body.get(..2500).unwrap_or(body);
+        (code == 403 || code == 503)
+            && (head.contains("cf-browser-verification")
+                || head.contains("challenge-platform")
+                || head.contains("<title>Just a moment...</title>"))
+    }
+
     async fn resolve_fuckingfast(&self, url: &str, interface: Option<&str>) -> Result<ResolvedLink> {
         let parsed = Url::parse(url)?;
         let expected_filename = parsed
@@ -352,87 +545,150 @@ impl LinkManager {
             segs[0]
         };
 
-        let profiles = [Profile::Safari17_0, Profile::Chrome131, Profile::Chrome124];
+        let cf_sess = self.get_cf_session(&clean_url);
+        let profiles = if cf_sess.is_some() {
+            [Profile::Chrome131, Profile::Chrome124, Profile::Safari17_0]
+        } else {
+            [Profile::Safari17_0, Profile::Chrome131, Profile::Chrome124]
+        };
         let mut last_err: Option<anyhow::Error> = None;
+        let mut saw_cf_challenge = false;
 
         for (attempt, &profile) in profiles.iter().enumerate() {
             let client = self.pool.get_client(interface, profile, false)?;
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                client
-                    .get(&clean_url)
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                    .header("Referer", "https://paste.fitgirl-repacks.site/")
-                    .send(),
-            )
-            .await
-            {
+            let mut get_req = client
+                .get(&clean_url)
+                .timeout(Duration::from_secs(10))
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Referer", "https://paste.fitgirl-repacks.site/");
+            if let Some(ref cf) = cf_sess {
+                get_req = get_req.header("Cookie", &cf.cookie_header);
+                if !cf.user_agent.is_empty() {
+                    get_req = get_req.header("User-Agent", &cf.user_agent);
+                }
+            }
+
+            match tokio::time::timeout(Duration::from_secs(10), get_req.send()).await {
                 Ok(Ok(resp)) => {
                     let code = resp.status().as_u16();
+                    let cf_mitigated = resp
+                        .headers()
+                        .get("cf-mitigated")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
                     if code == 404 {
                         return Err(anyhow!("Dead link (HTTP 404 Not Found on FuckingFast)."));
+                    }
+                    if cf_mitigated
+                        .as_deref()
+                        .map(|v| v.eq_ignore_ascii_case("challenge"))
+                        .unwrap_or(false)
+                    {
+                        drop(resp);
+                        self.pool.evict(interface, profile);
+                        saw_cf_challenge = true;
+                        last_err = Some(anyhow!("Cloudflare challenge on {profile:?} (HTTP {code})"));
+                        tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
+                        continue;
                     }
                     if matches!(code, 403 | 429) {
                         drop(resp);
                         self.pool.evict(interface, profile);
+                        if code == 403 {
+                            saw_cf_challenge = true;
+                        }
                         last_err = Some(anyhow!("HTTP {code} on {profile:?}"));
-                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        tokio::time::sleep(Duration::from_millis(450 * (attempt as u64 + 1))).await;
                         continue;
                     }
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = tokio::time::timeout(Duration::from_secs(8), resp.text())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default();
                     if text.get(..500).unwrap_or(&text).contains("Not Found") {
                         return Err(anyhow!("Dead link (HTTP 404 Not Found on FuckingFast)."));
                     }
-                    let head = text.get(..2500).unwrap_or(&text);
-                    if head.contains("cf-browser-verification")
-                        || head.contains("challenge-platform")
-                        || head.contains("<title>Just a moment...</title>")
-                    {
+                    if Self::is_cloudflare_challenge(code, cf_mitigated.as_deref(), &text) {
                         self.pool.evict(interface, profile);
+                        saw_cf_challenge = true;
                         last_err = Some(anyhow!("Cloudflare challenge on {profile:?}"));
-                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
                         continue;
                     }
                     if code != 200 {
                         self.pool.evict(interface, profile);
                         last_err = Some(anyhow!("HTTP {code}"));
-                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
                         continue;
                     }
 
-                    let hx_re = Regex::new(r#"hx-post="([^"]+)""#).unwrap();
-                    let hx_path = hx_re
+                    let hx_path = HX_POST_RE
                         .captures(&text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str().to_string())
                         .unwrap_or_else(|| format!("/f/{file_id}/go"));
                     let go_url = Url::parse(&clean_url)?.join(&hx_path)?.to_string();
 
-                    let post_resp = client
+                    let mut post_req = client
                         .post(&go_url)
+                        .timeout(Duration::from_secs(10))
                         .header("HX-Request", "true")
                         .header("HX-Current-URL", &clean_url)
                         .header("Referer", &clean_url)
-                        .header("Origin", "https://fuckingfast.co")
-                        .send()
-                        .await?;
+                        .header("Origin", "https://fuckingfast.co");
+                    if let Some(ref cf) = cf_sess {
+                        post_req = post_req.header("Cookie", &cf.cookie_header);
+                        if !cf.user_agent.is_empty() {
+                            post_req = post_req.header("User-Agent", &cf.user_agent);
+                        }
+                    }
+
+                    let post_resp = match tokio::time::timeout(Duration::from_secs(10), post_req.send()).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            self.pool.evict(interface, profile);
+                            last_err = Some(e.into());
+                            continue;
+                        }
+                        Err(_) => {
+                            self.pool.evict(interface, profile);
+                            last_err = Some(anyhow!("POST /go timed out on {profile:?}"));
+                            continue;
+                        }
+                    };
+
+                    let pcode = post_resp.status().as_u16();
+                    if matches!(pcode, 403 | 429) {
+                        self.pool.evict(interface, profile);
+                        if pcode == 403 {
+                            saw_cf_challenge = true;
+                        }
+                        last_err = Some(anyhow!("POST /go HTTP {pcode} on {profile:?}"));
+                        continue;
+                    }
 
                     let hx_redirect = post_resp
                         .headers()
                         .get("hx-redirect")
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
-                    let post_text = post_resp.text().await.unwrap_or_default();
+                    let post_text = tokio::time::timeout(Duration::from_secs(8), post_resp.text())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default();
 
                     let direct_url = hx_redirect.or_else(|| {
-                        let dl_re = Regex::new(r#"https?://dl\.fuckingfast\.co/dl/[^\s'"<>]+"#).unwrap();
-                        dl_re.find(&post_text).map(|m| m.as_str().to_string())
+                        FF_DL_RE.find(&post_text).map(|m| m.as_str().to_string())
                     });
 
                     let Some(direct_url) = direct_url else {
                         last_err = Some(anyhow!("Could not extract dl.fuckingfast.co link"));
                         continue;
                     };
+
+                    self.clear_cf_challenge();
 
                     if let Some(fname) = expected_filename {
                         return Ok(ResolvedLink {
@@ -442,16 +698,41 @@ impl LinkManager {
                         });
                     }
 
+                    let mut probed_name = sanitize_filename(&format!("{file_id}.rar"));
+                    let mut probed_size = 0u64;
+                    if let Ok(stream_client) = self.pool.get_stream_client(interface, Profile::Chrome131, true) {
+                        let ref_hdr = origin_referer(&clean_url).unwrap_or_default();
+                        let mut probe_req = stream_client
+                            .get(&direct_url)
+                            .timeout(Duration::from_secs(10))
+                            .header("Range", "bytes=0-0");
+                        if !ref_hdr.is_empty() {
+                            probe_req = probe_req.header("Referer", &ref_hdr);
+                        }
+                        if let Ok(Ok(probe)) = tokio::time::timeout(Duration::from_secs(10), probe_req.send()).await {
+                            if let Some(cr) = probe.headers().get("content-range").and_then(|v| v.to_str().ok()) {
+                                if let Some(sz) = cr.split('/').next_back().and_then(|s| s.parse::<u64>().ok()) {
+                                    probed_size = sz;
+                                }
+                            }
+                            if let Some(cd) = probe.headers().get("content-disposition").and_then(|v| v.to_str().ok()) {
+                                if let Some(parsed_cd) = Self::parse_content_disposition_filename(cd) {
+                                    probed_name = sanitize_filename(&parsed_cd);
+                                }
+                            }
+                        }
+                    }
+
                     return Ok(ResolvedLink {
                         direct_url,
-                        filename: sanitize_filename(&format!("{file_id}.rar")),
-                        file_size: 0,
+                        filename: probed_name,
+                        file_size: probed_size,
                     });
                 }
                 Ok(Err(e)) => {
                     self.pool.evict(interface, profile);
                     last_err = Some(e.into());
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
                 }
                 Err(_) => {
                     self.pool.evict(interface, profile);
@@ -459,7 +740,32 @@ impl LinkManager {
                 }
             }
         }
+        if saw_cf_challenge {
+            self.record_cf_challenge(&clean_url);
+            return Err(anyhow!(
+                "Cloudflare challenge on FuckingFast (use Verify Cloudflare in UI or wait for cooldown)"
+            ));
+        }
         Err(last_err.unwrap_or_else(|| anyhow!("FuckingFast resolution failed")))
+    }
+
+    pub fn parse_content_disposition_filename(cd: &str) -> Option<String> {
+        if let Some(idx) = cd.to_ascii_lowercase().find("filename*=") {
+            let raw = cd[idx + 10..].split(';').next()?.trim().trim_matches('"').trim_matches('\'');
+            let val = raw.rsplit("''").next().unwrap_or(raw);
+            let decoded = urlencoding_decode(val);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+        if let Some(idx) = cd.to_ascii_lowercase().find("filename=") {
+            let raw = cd[idx + 9..].split(';').next()?.trim().trim_matches('"').trim_matches('\'');
+            let decoded = urlencoding_decode(raw);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+        None
     }
 
     async fn resolve_datanodes(&self, url: &str, interface: Option<&str>) -> Result<ResolvedLink> {
@@ -477,11 +783,16 @@ impl LinkManager {
             .unwrap_or_default();
 
         let client = self.pool.get_client(interface, Profile::Chrome131, false)?;
-        let resp = client
-            .get(url)
-            .header("Referer", "https://paste.fitgirl-repacks.site/")
-            .send()
-            .await?;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(12),
+            client
+                .get(url)
+                .timeout(Duration::from_secs(12))
+                .header("Referer", "https://paste.fitgirl-repacks.site/")
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow!("DataNodes GET timed out"))??;
 
         let code = resp.status().as_u16();
         if code == 404 {
@@ -490,18 +801,19 @@ impl LinkManager {
         if code != 200 {
             return Err(anyhow!("DataNodes returned HTTP {code}"));
         }
-        let html = resp.text().await.unwrap_or_default();
+        let html = tokio::time::timeout(Duration::from_secs(8), resp.text())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         if html.contains("File Not Found") || html.to_lowercase().contains("file was deleted") {
             return Err(anyhow!("Dead link: File deleted on DataNodes."));
         }
 
-        let input_re = Regex::new(r#"(?i)<input[^>]*type=["']hidden["'][^>]*>"#).unwrap();
-        let name_re = Regex::new(r#"(?i)name=["']([^"']+)["']"#).unwrap();
-        let val_re = Regex::new(r#"(?i)value=["']([^"']*)["']"#).unwrap();
         let mut form: HashMap<String, String> = HashMap::new();
-        for tag in input_re.find_iter(&html) {
-            if let Some(nm) = name_re.captures(tag.as_str()).and_then(|c| c.get(1)) {
-                let val = val_re
+        for tag in DN_INPUT_RE.find_iter(&html) {
+            if let Some(nm) = DN_NAME_RE.captures(tag.as_str()).and_then(|c| c.get(1)) {
+                let val = DN_VAL_RE
                     .captures(tag.as_str())
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str())
@@ -516,12 +828,17 @@ impl LinkManager {
         form.entry("method_free".to_string())
             .or_insert_with(|| "Free Download >>".to_string());
 
-        let post_resp = client
-            .post(url)
-            .header("Referer", url)
-            .form(&form)
-            .send()
-            .await?;
+        let post_resp = tokio::time::timeout(
+            Duration::from_secs(12),
+            client
+                .post(url)
+                .timeout(Duration::from_secs(12))
+                .header("Referer", url)
+                .form(&form)
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow!("DataNodes POST timed out"))??;
 
         let pcode = post_resp.status().as_u16();
         if matches!(pcode, 301 | 302 | 303 | 307 | 308) {
@@ -544,8 +861,7 @@ impl LinkManager {
         }
 
         let post_html = post_resp.text().await.unwrap_or_default();
-        let direct_re = Regex::new(r#"https?://[a-zA-Z0-9.\-]+/d/[a-zA-Z0-9_\-]+/[^\s'"<>]+"#).unwrap();
-        if let Some(m) = direct_re.find(&post_html) {
+        if let Some(m) = DN_DIRECT_RE.find(&post_html) {
             let direct_url = m.as_str().to_string();
             let fname = if !expected_filename.is_empty() {
                 expected_filename
@@ -625,8 +941,7 @@ impl LinkManager {
                 return Err(anyhow!("Dead link (HTTP 404): MediaFire file removed."));
             }
             let html = resp.text().await.unwrap_or_default();
-            let btn_re = Regex::new(r#"(?i)<a\b[^>]*\bhref=["'](https?://download\d*\.mediafire\.com/[^"']+)["'][^>]*>"#).unwrap();
-            if let Some(cap) = btn_re.captures(&html) {
+            if let Some(cap) = MF_BTN_RE.captures(&html) {
                 let direct_url = cap[1].to_string();
                 let fname = Url::parse(&direct_url)
                     .ok()
@@ -657,5 +972,58 @@ impl LinkManager {
             filename: fname,
             file_size: 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cloudflare_challenge_detection() {
+        assert!(LinkManager::is_cloudflare_challenge(
+            403,
+            Some("challenge"),
+            ""
+        ));
+        assert!(LinkManager::is_cloudflare_challenge(
+            403,
+            None,
+            "<html><head><title>Just a moment...</title></head></html>"
+        ));
+        assert!(!LinkManager::is_cloudflare_challenge(
+            200,
+            None,
+            "<html><title>Download</title></html>"
+        ));
+    }
+
+    #[test]
+    fn test_content_disposition_parser() {
+        assert_eq!(
+            LinkManager::parse_content_disposition_filename(
+                "attachment; filename=\"Death_Stranding.part01.rar\""
+            ),
+            Some("Death_Stranding.part01.rar".to_string())
+        );
+        assert_eq!(
+            LinkManager::parse_content_disposition_filename(
+                "attachment; filename*=UTF-8''Game%20Part%2001.rar"
+            ),
+            Some("Game Part 01.rar".to_string())
+        );
+    }
+
+    #[test]
+    fn test_cf_session_domain_matching() {
+        let mgr = LinkManager::new(None);
+        mgr.set_cf_session(
+            "fuckingfast.co",
+            "cf_clearance=abc123".to_string(),
+            "Mozilla/5.0".to_string(),
+        );
+        assert!(mgr.get_cf_session("https://fuckingfast.co/xyz").is_some());
+        assert!(mgr.get_cf_session("https://dl.fuckingfast.co/dl/abc").is_some());
+        assert!(mgr.get_cf_session("https://datanodes.to/abc").is_none());
     }
 }
