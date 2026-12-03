@@ -1142,7 +1142,7 @@ impl DownloadEngine {
                         all_cf = false;
                     }
                     errors.push(format!("{label}: {msg}"));
-                    if msg.contains("404") || msg.contains("Dead link") {
+                    if msg.contains("404") || msg.contains("Dead link") || msg.contains("CAPTCHA") {
                         break;
                     }
                     if !cand_ip.is_empty() {

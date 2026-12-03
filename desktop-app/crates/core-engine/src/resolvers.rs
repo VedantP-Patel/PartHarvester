@@ -768,50 +768,30 @@ impl LinkManager {
         None
     }
 
-    async fn resolve_datanodes(&self, url: &str, interface: Option<&str>) -> Result<ResolvedLink> {
-        if self.rd_configured() {
-            if let Ok(r) = self.resolve_real_debrid(url, interface).await {
-                return Ok(r);
-            }
-        }
-        let parsed = Url::parse(url)?;
-        let parts: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
-        let file_id = parts.first().copied().unwrap_or("");
-        let expected_filename = parts
-            .get(1)
-            .map(|s| sanitize_filename(&urlencoding_decode(s)))
-            .unwrap_or_default();
+    fn is_datanodes_intermediate_redirect(location_url: &str) -> bool {
+        let Ok(u) = Url::parse(location_url) else {
+            return false;
+        };
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        let path = u.path().to_ascii_lowercase();
+        host.contains("datanodes.")
+            && !path.starts_with("/d/")
+            && (path == "/download" || path.ends_with("/download") || path == "/")
+    }
 
-        let client = self.pool.get_client(interface, Profile::Chrome131, false)?;
-        let resp = tokio::time::timeout(
-            Duration::from_secs(12),
-            client
-                .get(url)
-                .timeout(Duration::from_secs(12))
-                .header("Referer", "https://paste.fitgirl-repacks.site/")
-                .send(),
-        )
-        .await
-        .map_err(|_| anyhow!("DataNodes GET timed out"))??;
+    pub fn has_captcha_gate(html: &str) -> bool {
+        let lower = html.to_ascii_lowercase();
+        lower.contains("cf-turnstile")
+            || lower.contains("challenges.cloudflare.com/turnstile")
+            || lower.contains(":has-captcha=\"true\"")
+            || lower.contains("has-captcha=\"true\"")
+            || lower.contains("g-recaptcha")
+            || lower.contains("h-captcha")
+    }
 
-        let code = resp.status().as_u16();
-        if code == 404 {
-            return Err(anyhow!("Dead link (HTTP 404): File removed from DataNodes."));
-        }
-        if code != 200 {
-            return Err(anyhow!("DataNodes returned HTTP {code}"));
-        }
-        let html = tokio::time::timeout(Duration::from_secs(8), resp.text())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        if html.contains("File Not Found") || html.to_lowercase().contains("file was deleted") {
-            return Err(anyhow!("Dead link: File deleted on DataNodes."));
-        }
-
+    fn extract_datanodes_inputs(html: &str) -> HashMap<String, String> {
         let mut form: HashMap<String, String> = HashMap::new();
-        for tag in DN_INPUT_RE.find_iter(&html) {
+        for tag in DN_INPUT_RE.find_iter(html) {
             if let Some(nm) = DN_NAME_RE.captures(tag.as_str()).and_then(|c| c.get(1)) {
                 let val = DN_VAL_RE
                     .captures(tag.as_str())
@@ -821,60 +801,182 @@ impl LinkManager {
                 form.insert(nm.as_str().to_string(), val.to_string());
             }
         }
-        form.entry("op".to_string()).or_insert_with(|| "download2".to_string());
-        if !file_id.is_empty() {
-            form.entry("id".to_string()).or_insert_with(|| file_id.to_string());
+        form
+    }
+
+    async fn resolve_datanodes(&self, url: &str, interface: Option<&str>) -> Result<ResolvedLink> {
+        if self.rd_configured() {
+            return self.resolve_real_debrid(url, interface).await;
         }
-        form.entry("method_free".to_string())
-            .or_insert_with(|| "Free Download >>".to_string());
+        let parsed = Url::parse(url)?;
+        let parts: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+        let file_id = parts.first().copied().unwrap_or("");
+        let expected_filename = parts
+            .get(1)
+            .map(|s| sanitize_filename(&urlencoding_decode(s)))
+            .unwrap_or_default();
 
-        let post_resp = tokio::time::timeout(
-            Duration::from_secs(12),
-            client
-                .post(url)
-                .timeout(Duration::from_secs(12))
-                .header("Referer", url)
-                .form(&form)
-                .send(),
-        )
-        .await
-        .map_err(|_| anyhow!("DataNodes POST timed out"))??;
+        let profiles = [Profile::Safari17_0, Profile::Chrome124, Profile::Chrome131];
+        let mut last_err: Option<anyhow::Error> = None;
 
-        let pcode = post_resp.status().as_u16();
-        if matches!(pcode, 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = post_resp.headers().get("location").and_then(|v| v.to_str().ok()) {
-                let direct_url = parsed.join(loc.trim())?.to_string();
-                let fname = if !expected_filename.is_empty() {
-                    expected_filename
-                } else {
-                    Url::parse(&direct_url)
-                        .ok()
-                        .and_then(|u| u.path_segments()?.next_back().map(sanitize_filename))
-                        .unwrap_or_else(|| "part.rar".to_string())
-                };
-                return Ok(ResolvedLink {
-                    direct_url,
-                    filename: fname,
-                    file_size: 0,
-                });
-            }
-        }
-
-        let post_html = post_resp.text().await.unwrap_or_default();
-        if let Some(m) = DN_DIRECT_RE.find(&post_html) {
-            let direct_url = m.as_str().to_string();
-            let fname = if !expected_filename.is_empty() {
-                expected_filename
-            } else {
-                sanitize_filename(direct_url.split('/').next_back().unwrap_or("part.rar"))
+        for profile in profiles {
+            let client = self.pool.get_client(interface, profile, false)?;
+            let resp = match tokio::time::timeout(
+                Duration::from_secs(12),
+                client
+                    .get(url)
+                    .timeout(Duration::from_secs(12))
+                    .header("Referer", "https://paste.fitgirl-repacks.site/")
+                    .send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    self.pool.evict(interface, profile);
+                    last_err = Some(e.into());
+                    continue;
+                }
+                Err(_) => {
+                    self.pool.evict(interface, profile);
+                    last_err = Some(anyhow!("DataNodes GET timed out on {profile:?}"));
+                    continue;
+                }
             };
-            return Ok(ResolvedLink {
-                direct_url,
-                filename: fname,
-                file_size: 0,
-            });
+
+            let code = resp.status().as_u16();
+            if code == 404 {
+                return Err(anyhow!("Dead link (HTTP 404): File removed from DataNodes."));
+            }
+            if matches!(code, 403 | 429) {
+                self.pool.evict(interface, profile);
+                last_err = Some(anyhow!("DataNodes returned HTTP {code} on {profile:?}"));
+                continue;
+            }
+            if code != 200 {
+                last_err = Some(anyhow!("DataNodes returned HTTP {code}"));
+                continue;
+            }
+            let html = tokio::time::timeout(Duration::from_secs(8), resp.text())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            if html.contains("File Not Found") || html.to_lowercase().contains("file was deleted") {
+                return Err(anyhow!("Dead link: File deleted on DataNodes."));
+            }
+            if Self::has_captcha_gate(&html) {
+                return Err(anyhow!(
+                    "CAPTCHA required on DataNodes (Turnstile). Add a Real-Debrid token in Settings or use FuckingFast mirrors."
+                ));
+            }
+
+            let mut step_url = url.to_string();
+            let mut step_html = html;
+
+            for step in 0..2 {
+                if let Some(m) = DN_DIRECT_RE.find(&step_html) {
+                    let direct_url = m.as_str().to_string();
+                    let fname = if !expected_filename.is_empty() {
+                        expected_filename
+                    } else {
+                        sanitize_filename(direct_url.split('/').next_back().unwrap_or("part.rar"))
+                    };
+                    return Ok(ResolvedLink {
+                        direct_url,
+                        filename: fname,
+                        file_size: 0,
+                    });
+                }
+
+                let mut form = Self::extract_datanodes_inputs(&step_html);
+                form.entry("op".to_string())
+                    .or_insert_with(|| if step == 0 { "download1" } else { "download2" }.to_string());
+                if !file_id.is_empty() {
+                    form.entry("id".to_string()).or_insert_with(|| file_id.to_string());
+                }
+                form.entry("method_free".to_string())
+                    .or_insert_with(|| "Free Download >>".to_string());
+
+                let post_resp = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    client
+                        .post(&step_url)
+                        .timeout(Duration::from_secs(12))
+                        .header("Referer", &step_url)
+                        .form(&form)
+                        .send(),
+                )
+                .await
+                .map_err(|_| anyhow!("DataNodes POST timed out"))??;
+
+                let pcode = post_resp.status().as_u16();
+                if matches!(pcode, 301 | 302 | 303 | 307 | 308) {
+                    if let Some(loc) = post_resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                        let resolved_loc = Url::parse(&step_url)?.join(loc.trim())?.to_string();
+                        if Self::is_datanodes_intermediate_redirect(&resolved_loc) {
+                            let next_get = tokio::time::timeout(
+                                Duration::from_secs(12),
+                                client
+                                    .get(&resolved_loc)
+                                    .timeout(Duration::from_secs(12))
+                                    .header("Referer", &step_url)
+                                    .send(),
+                            )
+                            .await
+                            .map_err(|_| anyhow!("DataNodes /download GET timed out"))??;
+                            step_url = resolved_loc;
+                            step_html = next_get.text().await.unwrap_or_default();
+                            if Self::has_captcha_gate(&step_html) {
+                                return Err(anyhow!(
+                                    "CAPTCHA required on DataNodes (Turnstile). Add a Real-Debrid token in Settings or use FuckingFast mirrors."
+                                ));
+                            }
+                            continue;
+                        }
+
+                        let fname = if !expected_filename.is_empty() {
+                            expected_filename
+                        } else {
+                            Url::parse(&resolved_loc)
+                                .ok()
+                                .and_then(|u| u.path_segments()?.next_back().map(sanitize_filename))
+                                .unwrap_or_else(|| "part.rar".to_string())
+                        };
+                        return Ok(ResolvedLink {
+                            direct_url: resolved_loc,
+                            filename: fname,
+                            file_size: 0,
+                        });
+                    }
+                }
+
+                let post_html = post_resp.text().await.unwrap_or_default();
+                if Self::has_captcha_gate(&post_html) {
+                    return Err(anyhow!(
+                        "CAPTCHA required on DataNodes (Turnstile). Add a Real-Debrid token in Settings or use FuckingFast mirrors."
+                    ));
+                }
+                if let Some(m) = DN_DIRECT_RE.find(&post_html) {
+                    let direct_url = m.as_str().to_string();
+                    let fname = if !expected_filename.is_empty() {
+                        expected_filename
+                    } else {
+                        sanitize_filename(direct_url.split('/').next_back().unwrap_or("part.rar"))
+                    };
+                    return Ok(ResolvedLink {
+                        direct_url,
+                        filename: fname,
+                        file_size: 0,
+                    });
+                }
+                step_html = post_html;
+            }
+
+            return Err(anyhow!("DataNodes direct link not found (no redirect or CDN URL returned)."));
         }
-        Err(anyhow!("DataNodes direct link not found in POST response."))
+
+        Err(last_err.unwrap_or_else(|| anyhow!("DataNodes resolution failed.")))
     }
 
     async fn resolve_generic(&self, url: &str, interface: Option<&str>) -> Result<ResolvedLink> {
@@ -1025,5 +1127,17 @@ mod tests {
         assert!(mgr.get_cf_session("https://fuckingfast.co/xyz").is_some());
         assert!(mgr.get_cf_session("https://dl.fuckingfast.co/dl/abc").is_some());
         assert!(mgr.get_cf_session("https://datanodes.to/abc").is_none());
+    }
+
+    #[test]
+    fn test_datanodes_redirect_and_captcha_detection() {
+        assert!(LinkManager::is_datanodes_intermediate_redirect("https://datanodes.to/download"));
+        assert!(!LinkManager::is_datanodes_intermediate_redirect(
+            "https://cdn1.datanodes.to/d/abc123/game.part01.rar"
+        ));
+        assert!(LinkManager::has_captcha_gate(
+            r#"<download-countdown :has-captcha="true" captcha-html="cf-turnstile"></download-countdown>"#
+        ));
+        assert!(!LinkManager::has_captcha_gate("<html><title>Download Ready</title></html>"));
     }
 }

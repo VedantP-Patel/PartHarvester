@@ -850,7 +850,7 @@ class AsyncDownloader:
                 return
             except Exception as exc:
                 err_str = str(exc)
-                if "404" in err_str or "Dead link" in err_str:
+                if "404" in err_str or "Dead link" in err_str or "CAPTCHA" in err_str:
                     task.status = TaskStatus.FAILED
                     task.error_message = err_str
                     return
