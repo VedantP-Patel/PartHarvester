@@ -185,7 +185,7 @@ class AsyncDownloader:
                     self._auto_retry_state.pop(task.id, None)
                 continue
             err = task.error_message or ""
-            if "404" in err or "Dead link" in err:
+            if "404" in err or "Dead link" in err or "CAPTCHA" in err:
                 continue
             state = self._auto_retry_state.setdefault(task.id, [0, None])
             rounds, next_ts = state

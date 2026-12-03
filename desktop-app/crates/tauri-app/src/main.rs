@@ -167,6 +167,11 @@ async fn manual_extract(state: State<'_, AppState>, group_key: String) -> Result
 }
 
 #[tauri::command]
+fn dismiss_extraction_job(state: State<'_, AppState>, group_key: String) -> bool {
+    state.engine.dismiss_extraction_job(&group_key)
+}
+
+#[tauri::command]
 async fn verify_sfv(sfv_path: String) -> Result<Vec<ChecksumResult>, String> {
     tokio::task::spawn_blocking(move || verify_sfv_file(&PathBuf::from(sfv_path)))
         .await
@@ -289,6 +294,7 @@ fn main() {
             open_folder,
             reveal_task_file,
             manual_extract,
+            dismiss_extraction_job,
             verify_sfv,
             open_cf_verify,
             capture_cf_cookies,

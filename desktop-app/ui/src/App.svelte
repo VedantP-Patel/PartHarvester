@@ -592,7 +592,7 @@
           <div class="extract-row">
             <div>
               <div class="font-mono">{job.group_key}</div>
-              <div class="text-dim">{job.output_dir}</div>
+              <div class="text-dim">{job.error ? job.error : job.output_dir}</div>
             </div>
             <div class="extract-right">
               <div class="progress-track small-track">
@@ -602,6 +602,9 @@
                 <span class="chip-dot"></span>
                 {job.status} {job.status === 'EXTRACTING' ? `${job.progress_pct.toFixed(0)}%` : ''}
               </span>
+              {#if job.status !== 'EXTRACTING'}
+                <button class="btn btn-secondary btn-row" title="Dismiss" onclick={() => invoke('dismiss_extraction_job', { groupKey: job.group_key }).then(refreshStatus)}>&times;</button>
+              {/if}
             </div>
           </div>
         {/each}

@@ -8,6 +8,7 @@ from curl_cffi import requests
 
 from resolvers.datanodes import DataNodesResolver
 from resolvers.debrider import RealDebridClient
+from resolvers.filekeeper import FileKeeperResolver
 from resolvers.fuckingfast import FuckingFastResolver
 from resolvers.generic import GenericResolver
 from resolvers.privatebin import (
@@ -94,6 +95,7 @@ class LinkManager:
 
         await self.rd_client.close_all()
         await DataNodesResolver.close_all()
+        await FileKeeperResolver.close_all()
         await GenericResolver.close_all()
         if hasattr(FuckingFastResolver, "close_all"):
             await FuckingFastResolver.close_all()
@@ -188,6 +190,13 @@ class LinkManager:
 
             if "datanodes.to" in netloc:
                 res = await DataNodesResolver.resolve(
+                    url, debrider=self.rd_client, interface=interface
+                )
+                self._pre_resolution_cache[cache_key] = (time.monotonic(), res)
+                return res
+
+            if "filekeeper.net" in netloc:
+                res = await FileKeeperResolver.resolve(
                     url, debrider=self.rd_client, interface=interface
                 )
                 self._pre_resolution_cache[cache_key] = (time.monotonic(), res)

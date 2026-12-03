@@ -326,6 +326,21 @@ impl SqliteStore {
             Err(_) => HashMap::new(),
         }
     }
+
+    pub fn delete_extraction_job(&self, group_key: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM extraction_jobs WHERE group_key = ?1",
+            params![group_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_extraction_jobs(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM extraction_jobs", [])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

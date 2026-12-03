@@ -733,11 +733,21 @@ impl DownloadEngine {
         self.journal_dirty.lock().clear();
         self.task_assigned_ip.lock().clear();
         self.auto_retry_state.lock().clear();
+        self.extraction_jobs.lock().clear();
+        let _ = self.store.clear_extraction_jobs();
         let _ = self.store.save_tasks(&tasks);
         if delete_files {
             delete_task_files_bg(files_to_delete);
         }
         cnt
+    }
+
+    pub fn dismiss_extraction_job(&self, group_key: &str) -> bool {
+        let removed = self.extraction_jobs.lock().remove(group_key).is_some();
+        if removed {
+            let _ = self.store.delete_extraction_job(group_key);
+        }
+        removed
     }
 
     pub fn sort_tasks(&self, criterion: &str) {
@@ -887,7 +897,11 @@ impl DownloadEngine {
                 continue;
             }
             let err = t.error_message.as_deref().unwrap_or("");
-            if err.contains("404") || err.contains("Dead link") || err.contains("Insufficient disk space") {
+            if err.contains("404")
+                || err.contains("Dead link")
+                || err.contains("CAPTCHA")
+                || err.contains("Insufficient disk space")
+            {
                 continue;
             }
             let entry = retry_state.entry(t.id.clone()).or_insert_with(|| {
@@ -1105,7 +1119,7 @@ impl DownloadEngine {
                 self.net_mgr.increment_connections(&cand_ip);
             }
             let res = tokio::time::timeout(
-                Duration::from_secs(16),
+                Duration::from_secs(25),
                 self.link_mgr.resolve_link(&orig_url, bind_opt, true),
             )
             .await;
@@ -1366,6 +1380,7 @@ impl DownloadEngine {
             }
 
             let mut all_ok = true;
+            let mut last_seg_err: Option<String> = None;
             let mut tick = tokio::time::interval(Duration::from_millis(1500));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1414,7 +1429,11 @@ impl DownloadEngine {
                                     }
                                 }
                             }
-                            Some(Ok(Err(_))) | Some(Err(_)) => {
+                            Some(Ok(Err(e))) => {
+                                last_seg_err = Some(e.to_string());
+                                all_ok = false;
+                            }
+                            Some(Err(_)) => {
                                 all_ok = false;
                             }
                             None => break,
@@ -1531,7 +1550,9 @@ impl DownloadEngine {
                 self.complete_task(&task_id, file_size);
                 return;
             } else {
-                // Re-queue on transient segment failure so healthy adapter can finish remaining holes
+                // Force JIT re-resolution next attempt (CDN tokens like FileKeeper/FuckingFast expire)
+                self.link_mgr.invalidate_cache(&orig_url);
+                let reason = last_seg_err.as_deref().unwrap_or("Segment transfer interrupted");
                 let mut tasks = self.tasks.lock();
                 if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
                     if t.status == TaskStatus::Downloading {
@@ -1540,12 +1561,12 @@ impl DownloadEngine {
                             t.status = TaskStatus::Queued;
                             t.speed_bytes_sec = 0.0;
                             t.eta_seconds = None;
-                            t.error_message = Some(format!("Retrying ({})...", t.retries));
+                            t.error_message = Some(format!("Retrying ({}): {reason}", t.retries));
                         } else {
                             t.status = TaskStatus::Failed;
                             t.speed_bytes_sec = 0.0;
                             t.eta_seconds = None;
-                            t.error_message = Some("Max segment retries exceeded".to_string());
+                            t.error_message = Some(format!("Download failed: {reason}"));
                         }
                     }
                 }
@@ -1557,6 +1578,7 @@ impl DownloadEngine {
                 .download_single(&task_id, &direct_url, &referer, &interface_ip, &part_path, &final_path, buf_kb)
                 .await
             {
+                self.link_mgr.invalidate_cache(&orig_url);
                 self.fail_task(&task_id, &e.to_string());
             }
         }

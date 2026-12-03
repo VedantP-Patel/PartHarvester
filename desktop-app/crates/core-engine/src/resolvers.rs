@@ -18,6 +18,8 @@ static DN_INPUT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<input[
 static DN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)name=["']([^"']+)["']"#).unwrap());
 static DN_VAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)value=["']([^"']*)["']"#).unwrap());
 static DN_DIRECT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[a-zA-Z0-9.\-]+/d/[a-zA-Z0-9_\-]+/[^\s'"<>]+"#).unwrap());
+static FK_DATA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bdata-(countdown|code|rand|referer|method|has-password|has-captcha)=["']([^"']*)["']"#).unwrap());
+static FK_CDN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[a-zA-Z0-9.\-]+/[fd]/[a-zA-Z0-9_\-]+[^\s'"<>]*"#).unwrap());
 static MF_BTN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<a\b[^>]*\bhref=["'](https?://download\d*\.mediafire\.com/[^"']+)["'][^>]*>"#).unwrap());
 use tokio::sync::Semaphore;
 use url::Url;
@@ -427,6 +429,8 @@ impl LinkManager {
             self.resolve_fuckingfast(url, interface).await?
         } else if netloc.contains("datanodes.to") {
             self.resolve_datanodes(url, interface).await?
+        } else if netloc.contains("filekeeper.net") {
+            self.resolve_filekeeper(url, interface).await?
         } else {
             self.resolve_generic(url, interface).await?
         };
@@ -774,7 +778,7 @@ impl LinkManager {
         };
         let host = u.host_str().unwrap_or("").to_ascii_lowercase();
         let path = u.path().to_ascii_lowercase();
-        host.contains("datanodes.")
+        (host.contains("datanodes.") || host.contains("filekeeper."))
             && !path.starts_with("/d/")
             && (path == "/download" || path.ends_with("/download") || path == "/")
     }
@@ -804,6 +808,235 @@ impl LinkManager {
         form
     }
 
+    pub fn parse_filekeeper_attrs(html: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for cap in FK_DATA_RE.captures_iter(html) {
+            if let (Some(k), Some(v)) = (cap.get(1), cap.get(2)) {
+                map.insert(k.as_str().to_ascii_lowercase(), v.as_str().to_string());
+            }
+        }
+        map
+    }
+
+    async fn fetch_following_intermediate_redirects(
+        client: &Client,
+        start_url: &str,
+        initial_referer: &str,
+        timeout_secs: u64,
+    ) -> Result<(String, u16, String)> {
+        let mut curr_url = start_url.to_string();
+        let mut referer = initial_referer.to_string();
+
+        for _ in 0..4 {
+            let resp = tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                client
+                    .get(&curr_url)
+                    .timeout(Duration::from_secs(timeout_secs))
+                    .header("Referer", &referer)
+                    .header(
+                        "Accept",
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    )
+                    .send(),
+            )
+            .await
+            .map_err(|_| anyhow!("GET timed out on {curr_url}"))??;
+
+            let code = resp.status().as_u16();
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                    let next = Url::parse(&curr_url)?.join(loc.trim())?.to_string();
+                    referer = curr_url;
+                    curr_url = next;
+                    continue;
+                }
+            }
+
+            let html = tokio::time::timeout(Duration::from_secs(8), resp.text())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            return Ok((curr_url, code, html));
+        }
+        Err(anyhow!("Too many redirects on {start_url}"))
+    }
+
+    async fn resolve_filekeeper(&self, url: &str, interface: Option<&str>) -> Result<ResolvedLink> {
+        if self.rd_configured() {
+            if let Ok(r) = self.resolve_real_debrid(url, interface).await {
+                return Ok(r);
+            }
+        }
+
+        let parsed = Url::parse(url)?;
+        let parts: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+        let file_id = parts.first().copied().unwrap_or("");
+        let expected_filename = parts
+            .get(1)
+            .map(|s| sanitize_filename(&urlencoding_decode(s)))
+            .unwrap_or_default();
+        let origin = origin_referer(url).unwrap_or_else(|| "https://filekeeper.net".to_string());
+        let origin_no_slash = origin.trim_end_matches('/').to_string();
+
+        let profiles = [Profile::Safari17_0, Profile::Chrome124, Profile::Chrome131];
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for profile in profiles {
+            let client = self.pool.get_client(interface, profile, false)?;
+            let (page_url, code, html) = match Self::fetch_following_intermediate_redirects(
+                &client,
+                url,
+                "https://paste.fitgirl-repacks.site/",
+                12,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    self.pool.evict(interface, profile);
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            if code == 404 {
+                return Err(anyhow!("Dead link (HTTP 404): File removed from FileKeeper."));
+            }
+            if matches!(code, 403 | 429) {
+                self.pool.evict(interface, profile);
+                last_err = Some(anyhow!("FileKeeper returned HTTP {code} on {profile:?}"));
+                continue;
+            }
+            if code != 200 {
+                last_err = Some(anyhow!("FileKeeper returned HTTP {code}"));
+                continue;
+            }
+            if html.contains("File Not Found") || html.to_lowercase().contains("file was deleted") {
+                return Err(anyhow!("Dead link: File deleted on FileKeeper."));
+            }
+
+            let attrs = Self::parse_filekeeper_attrs(&html);
+            if attrs.get("has-captcha").map(|v| v == "true").unwrap_or(false)
+                || Self::has_captcha_gate(&html)
+            {
+                return Err(anyhow!(
+                    "CAPTCHA required on FileKeeper. Complete verification or use another mirror."
+                ));
+            }
+            if attrs.get("has-password").map(|v| v == "true").unwrap_or(false) {
+                return Err(anyhow!("FileKeeper link is password-protected."));
+            }
+
+            let code_val = attrs
+                .get("code")
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_str())
+                .unwrap_or(file_id);
+            let countdown_secs = attrs
+                .get("countdown")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(5)
+                .min(15);
+
+            let mut form = Self::extract_datanodes_inputs(&html);
+            form.insert("op".to_string(), "download2".to_string());
+            if !code_val.is_empty() {
+                form.insert("id".to_string(), code_val.to_string());
+            }
+            form.insert(
+                "rand".to_string(),
+                attrs.get("rand").cloned().unwrap_or_default(),
+            );
+            form.insert(
+                "referer".to_string(),
+                attrs
+                    .get("referer")
+                    .cloned()
+                    .unwrap_or_else(|| url.to_string()),
+            );
+            let method = attrs
+                .get("method")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "Free download".to_string());
+            form.insert("method_free".to_string(), method);
+            form.insert("down_direct".to_string(), "1".to_string());
+
+            for post_attempt in 0..2 {
+                if post_attempt == 1 {
+                    tokio::time::sleep(Duration::from_secs(countdown_secs.max(1) + 1)).await;
+                }
+                let post_resp = match tokio::time::timeout(
+                    Duration::from_secs(12),
+                    client
+                        .post(&page_url)
+                        .timeout(Duration::from_secs(12))
+                        .header("Referer", &page_url)
+                        .header("Origin", &origin_no_slash)
+                        .form(&form)
+                        .send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        last_err = Some(e.into());
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(anyhow!("FileKeeper POST timed out on {profile:?}"));
+                        continue;
+                    }
+                };
+
+                let pcode = post_resp.status().as_u16();
+                if matches!(pcode, 301 | 302 | 303 | 307 | 308) {
+                    if let Some(loc) = post_resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                        let resolved_loc = Url::parse(&page_url)?.join(loc.trim())?.to_string();
+                        if !Self::is_datanodes_intermediate_redirect(&resolved_loc) {
+                            let fname = if !expected_filename.is_empty() {
+                                expected_filename
+                            } else {
+                                Url::parse(&resolved_loc)
+                                    .ok()
+                                    .and_then(|u| u.path_segments()?.next_back().map(sanitize_filename))
+                                    .unwrap_or_else(|| "part.rar".to_string())
+                            };
+                            return Ok(ResolvedLink {
+                                direct_url: resolved_loc,
+                                filename: fname,
+                                file_size: 0,
+                            });
+                        }
+                    }
+                }
+
+                let post_html = post_resp.text().await.unwrap_or_default();
+                if Self::has_captcha_gate(&post_html) {
+                    return Err(anyhow!("CAPTCHA required on FileKeeper."));
+                }
+                if let Some(m) = FK_CDN_RE.find(&post_html) {
+                    let direct_url = m.as_str().to_string();
+                    let fname = if !expected_filename.is_empty() {
+                        expected_filename
+                    } else {
+                        sanitize_filename(direct_url.split('/').next_back().unwrap_or("part.rar"))
+                    };
+                    return Ok(ResolvedLink {
+                        direct_url,
+                        filename: fname,
+                        file_size: 0,
+                    });
+                }
+                last_err = Some(anyhow!("FileKeeper POST HTTP {pcode} did not return a CDN link"));
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("FileKeeper resolution failed.")))
+    }
+
     async fn resolve_datanodes(&self, url: &str, interface: Option<&str>) -> Result<ResolvedLink> {
         if self.rd_configured() {
             return self.resolve_real_debrid(url, interface).await;
@@ -821,30 +1054,22 @@ impl LinkManager {
 
         for profile in profiles {
             let client = self.pool.get_client(interface, profile, false)?;
-            let resp = match tokio::time::timeout(
-                Duration::from_secs(12),
-                client
-                    .get(url)
-                    .timeout(Duration::from_secs(12))
-                    .header("Referer", "https://paste.fitgirl-repacks.site/")
-                    .send(),
+            let (mut step_url, code, mut step_html) = match Self::fetch_following_intermediate_redirects(
+                &client,
+                url,
+                "https://paste.fitgirl-repacks.site/",
+                12,
             )
             .await
             {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
+                Ok(v) => v,
+                Err(e) => {
                     self.pool.evict(interface, profile);
-                    last_err = Some(e.into());
-                    continue;
-                }
-                Err(_) => {
-                    self.pool.evict(interface, profile);
-                    last_err = Some(anyhow!("DataNodes GET timed out on {profile:?}"));
+                    last_err = Some(e);
                     continue;
                 }
             };
 
-            let code = resp.status().as_u16();
             if code == 404 {
                 return Err(anyhow!("Dead link (HTTP 404): File removed from DataNodes."));
             }
@@ -857,22 +1082,14 @@ impl LinkManager {
                 last_err = Some(anyhow!("DataNodes returned HTTP {code}"));
                 continue;
             }
-            let html = tokio::time::timeout(Duration::from_secs(8), resp.text())
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            if html.contains("File Not Found") || html.to_lowercase().contains("file was deleted") {
+            if step_html.contains("File Not Found") || step_html.to_lowercase().contains("file was deleted") {
                 return Err(anyhow!("Dead link: File deleted on DataNodes."));
             }
-            if Self::has_captcha_gate(&html) {
+            if Self::has_captcha_gate(&step_html) {
                 return Err(anyhow!(
-                    "CAPTCHA required on DataNodes (Turnstile). Add a Real-Debrid token in Settings or use FuckingFast mirrors."
+                    "CAPTCHA required on DataNodes (Turnstile). Use FileKeeper / FuckingFast mirrors or add a Real-Debrid token in Settings."
                 ));
             }
-
-            let mut step_url = url.to_string();
-            let mut step_html = html;
 
             for step in 0..2 {
                 if let Some(m) = DN_DIRECT_RE.find(&step_html) {
@@ -929,7 +1146,7 @@ impl LinkManager {
                             step_html = next_get.text().await.unwrap_or_default();
                             if Self::has_captcha_gate(&step_html) {
                                 return Err(anyhow!(
-                                    "CAPTCHA required on DataNodes (Turnstile). Add a Real-Debrid token in Settings or use FuckingFast mirrors."
+                                    "CAPTCHA required on DataNodes (Turnstile). Use FileKeeper / FuckingFast mirrors or add a Real-Debrid token in Settings."
                                 ));
                             }
                             continue;
@@ -954,7 +1171,7 @@ impl LinkManager {
                 let post_html = post_resp.text().await.unwrap_or_default();
                 if Self::has_captcha_gate(&post_html) {
                     return Err(anyhow!(
-                        "CAPTCHA required on DataNodes (Turnstile). Add a Real-Debrid token in Settings or use FuckingFast mirrors."
+                        "CAPTCHA required on DataNodes (Turnstile). Use FileKeeper / FuckingFast mirrors or add a Real-Debrid token in Settings."
                     ));
                 }
                 if let Some(m) = DN_DIRECT_RE.find(&post_html) {
@@ -1132,12 +1349,32 @@ mod tests {
     #[test]
     fn test_datanodes_redirect_and_captcha_detection() {
         assert!(LinkManager::is_datanodes_intermediate_redirect("https://datanodes.to/download"));
+        assert!(LinkManager::is_datanodes_intermediate_redirect("https://filekeeper.net/download"));
         assert!(!LinkManager::is_datanodes_intermediate_redirect(
-            "https://cdn1.datanodes.to/d/abc123/game.part01.rar"
+            "https://edge01.fetchio.cc/f/abc123?sig=xyz"
         ));
         assert!(LinkManager::has_captcha_gate(
             r#"<download-countdown :has-captcha="true" captcha-html="cf-turnstile"></download-countdown>"#
         ));
         assert!(!LinkManager::has_captcha_gate("<html><title>Download Ready</title></html>"));
+    }
+
+    #[test]
+    fn test_filekeeper_countdown_attrs_parser() {
+        let html = r#"
+            <div id="download-countdown"
+                 data-countdown="5"
+                 data-code="5yvbriimv85d"
+                 data-referer="https://paste.fitgirl-repacks.site/"
+                 data-rand=""
+                 data-method="Free download"
+                 data-has-password="false"
+                 data-has-captcha="false">
+        "#;
+        let attrs = LinkManager::parse_filekeeper_attrs(html);
+        assert_eq!(attrs.get("countdown").map(String::as_str), Some("5"));
+        assert_eq!(attrs.get("code").map(String::as_str), Some("5yvbriimv85d"));
+        assert_eq!(attrs.get("method").map(String::as_str), Some("Free download"));
+        assert_eq!(attrs.get("has-captcha").map(String::as_str), Some("false"));
     }
 }

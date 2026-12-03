@@ -19,6 +19,7 @@ def test_datanodes_intermediate_redirect_and_captcha_helpers():
 async def test_datanodes_follows_302_download_and_fails_fast_on_turnstile():
     fake_get1 = MagicMock(
         status_code=200,
+        url="https://datanodes.to/download",
         text='<input type="hidden" name="op" value="download1"><input type="hidden" name="id" value="abc123">',
     )
     fake_post1 = MagicMock(
@@ -28,6 +29,7 @@ async def test_datanodes_follows_302_download_and_fails_fast_on_turnstile():
     )
     fake_get2 = MagicMock(
         status_code=200,
+        url="https://datanodes.to/download",
         text='<input type="hidden" name="op" value="download2"><input type="hidden" name="id" value="abc123">',
     )
     fake_post2 = MagicMock(

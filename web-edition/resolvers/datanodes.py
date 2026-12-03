@@ -90,7 +90,7 @@ class DataNodesResolver:
         host = (parsed.netloc or "").lower()
         path = (parsed.path or "").lower()
         return (
-            "datanodes." in host
+            ("datanodes." in host or "filekeeper." in host)
             and not path.startswith("/d/")
             and (path == "/download" or path.endswith("/download") or path == "/")
         )
@@ -141,7 +141,7 @@ class DataNodesResolver:
         for idx, profile in enumerate(cls._PROFILES):
             session = cls._get_session(interface, impersonate=profile)
             try:
-                resp = await session.get(url, headers=headers, timeout=timeout)
+                resp = await session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
                 if resp.status_code == 404:
                     raise ValueError("Dead link (HTTP 404): File removed from DataNodes.")
                 if resp.status_code in (403, 429):
@@ -156,10 +156,10 @@ class DataNodesResolver:
                     raise ValueError("Dead link: File deleted on DataNodes.")
                 if cls.has_captcha_gate(html):
                     raise ValueError(
-                        "CAPTCHA required on DataNodes (Turnstile). Add a Real-Debrid token in Settings or use FuckingFast mirrors."
+                        "CAPTCHA required on DataNodes (Turnstile). Use FileKeeper / FuckingFast mirrors or add a Real-Debrid token in Settings."
                     )
 
-                step_url = url
+                step_url = str(getattr(resp, "url", "") or url)
                 step_html = html
                 for step in range(2):
                     direct_match = cls.DIRECT_URL_REGEX.search(step_html)
