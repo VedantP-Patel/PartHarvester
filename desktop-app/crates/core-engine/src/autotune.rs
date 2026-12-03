@@ -27,8 +27,9 @@ pub struct SmartAutoTuner {
 }
 
 impl SmartAutoTuner {
-    const BURST_MAX_SOCKETS_PER_IP: u32 = 8;
+    const BURST_MAX_SOCKETS_PER_IP: u32 = 16;
     const MIN_SOCKETS_PER_IP: u32 = 1;
+    const MAX_PENALTY: u32 = 10;
 
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -78,9 +79,14 @@ impl SmartAutoTuner {
         let step = if pressure { 2 } else { 1 };
         let mut st = self.state.lock();
         let cur = *st.penalty_by_ip.get(ip).unwrap_or(&0);
-        st.penalty_by_ip.insert(ip.to_string(), (cur + step).min(5));
+        st.penalty_by_ip.insert(ip.to_string(), (cur + step).min(Self::MAX_PENALTY));
         st.last_error_ts.insert(ip.to_string(), Instant::now());
         st.clean_completions.insert(ip.to_string(), 0);
+    }
+
+    pub fn penalty_for(&self, ip: Option<&str>) -> u32 {
+        let Some(ip) = ip else { return 0 };
+        *self.state.lock().penalty_by_ip.get(ip).unwrap_or(&0)
     }
 
     pub fn record_stream_success(&self, ip: Option<&str>) {
@@ -149,16 +155,16 @@ impl SmartAutoTuner {
             let ip = &ad.ip_address;
             let speed = Self::adapter_speed_mbps(ad);
             let is_ultra_slow = fastest_mbps >= 2.0 && speed > 0.0 && speed < fastest_mbps * 0.10;
-            let target = if speed <= 0.1 {
-                if active.len() == 1 { 4 } else { 3 }
-            } else if speed < 2.0 {
-                if is_ultra_slow { 1 } else { 2 }
-            } else if speed < 8.0 {
-                if active.len() == 1 { 4 } else { 3 }
+            // Clean connections below saturation scale up rather than down so per-stream-throttled
+            // CDNs (e.g. 0.5 MB/s/conn) aggregate across multiple sockets unless Reset-Guard intervenes.
+            let target = if is_ultra_slow {
+                1
+            } else if speed <= 0.1 {
+                if active.len() == 1 { 8 } else { 4 }
             } else if speed < 20.0 {
-                if active.len() == 1 { 5 } else { 3 }
+                if active.len() == 1 { 12 } else { 6 }
             } else if speed < 45.0 {
-                if active.len() == 1 { 6 } else { 4 }
+                if active.len() == 1 { 14 } else { 8 }
             } else {
                 Self::BURST_MAX_SOCKETS_PER_IP
             };
@@ -189,8 +195,12 @@ impl SmartAutoTuner {
             (2, 2)
         } else if total_sockets <= 6 {
             (2, fast_nets.clamp(2, 3))
+        } else if total_sockets <= 10 {
+            let segs = if fast_nets >= 2 { fast_nets.clamp(2, 4) } else { 4 };
+            let conc = (total_sockets / segs).clamp(2, 5);
+            (conc, segs)
         } else {
-            let segs = if fast_nets >= 2 { fast_nets.clamp(2, 4) } else { 3 };
+            let segs = if fast_nets >= 2 { fast_nets.clamp(2, 4) } else { 4 };
             let conc = (total_sockets / segs).clamp(2, 5);
             (conc, segs)
         };
@@ -267,5 +277,39 @@ mod tests {
         assert_eq!(*rec.per_adapter_max_conns.get("10.31.190.159").unwrap(), 1);
         assert_eq!(rec.segments_per_file, 2);
         assert!(rec.max_concurrency >= 2);
+    }
+
+    #[test]
+    fn test_solo_clean_slow_adapter_scales_up_unless_penalized() {
+        let tuner = SmartAutoTuner::new(true);
+        let mk = |ip: &str, mbps: f64| NetworkAdapter {
+            name: ip.to_string(),
+            ip_address: ip.to_string(),
+            is_up: true,
+            has_gateway: true,
+            speed_mbps: 433,
+            friendly_type: "Wi-Fi".to_string(),
+            is_enabled: true,
+            current_speed_bytes: mbps * 1024.0 * 1024.0,
+            ewma_speed_bytes: mbps * 1024.0 * 1024.0,
+            active_connections: 0,
+            max_concurrency_cap: 3,
+            allocated_slots: 3,
+            bandwidth_share_pct: 100.0,
+        };
+
+        // Per-connection-throttled CDN (~0.9 MB/s total cleanly) must scale UP sockets instead of dropping to 2
+        let rec = tuner.evaluate(&[mk("10.19.27.236", 0.9)]);
+        assert_eq!(*rec.per_adapter_max_conns.get("10.19.27.236").unwrap(), 12);
+        assert!(rec.total_socket_budget >= 12);
+        assert!(rec.max_concurrency >= 2);
+        assert!(rec.segments_per_file >= 3);
+
+        // Actual stream errors must dial sockets down via Reset-Guard
+        for _ in 0..5 {
+            tuner.record_stream_error(Some("10.19.27.236"), "HTTP 429 reset");
+        }
+        let penalized = tuner.evaluate(&[mk("10.19.27.236", 0.9)]);
+        assert_eq!(*penalized.per_adapter_max_conns.get("10.19.27.236").unwrap(), 2);
     }
 }

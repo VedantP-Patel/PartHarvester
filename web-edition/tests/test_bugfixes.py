@@ -163,3 +163,33 @@ async def test_range_not_supported_falls_back_cleanly_to_single_stream(tmp_path)
     assert single_calls == [False], "Sparse preallocated .part file must be removed before single-stream fallback"
     assert t.supports_range is False
     assert t.status == TaskStatus.COMPLETED
+
+
+def test_autotune_solo_clean_adapter_scales_up_and_manual_budget():
+    """Clean single adapter on a per-stream-capped host scales up sockets; manual mode honors budget."""
+    tuner = SmartAutoTuner()
+    rec = tuner.evaluate([{
+        "ip_address": "10.19.27.236",
+        "is_enabled": True,
+        "is_up": True,
+        "ewma_speed_bytes": 0.9 * 1024 * 1024,
+        "current_speed_bytes": 0.9 * 1024 * 1024,
+    }])
+    assert rec.per_adapter_max_conns["10.19.27.236"] == 12
+    assert rec.total_socket_budget >= 12
+
+    rec_multi = tuner.evaluate([
+        {"ip_address": "10.0.0.1", "is_enabled": True, "is_up": True, "ewma_speed_bytes": 19 * 1024 * 1024, "current_speed_bytes": 0.0},
+        {"ip_address": "10.0.0.2", "is_enabled": True, "is_up": True, "ewma_speed_bytes": 0.5 * 1024 * 1024, "current_speed_bytes": 0.0},
+    ])
+    assert rec_multi.per_adapter_max_conns["10.0.0.1"] >= 6
+    assert rec_multi.per_adapter_max_conns["10.0.0.2"] == 1
+
+    d = AsyncDownloader(LinkManager(), NetworkManager(), MagicMock())
+    ad = type("Ad", (), {"ip_address": "10.19.27.236", "is_enabled": True, "is_up": True, "ewma_speed_bytes": 0.0, "current_speed_bytes": 0.0})()
+    d.net_manager.get_available_adapters = lambda: [ad]
+    d.auto_tune_enabled = False
+    d.max_concurrency = 4
+    d.segments_per_file = 4
+    d.apply_auto_tune()
+    assert d.net_manager._per_adapter_caps["10.19.27.236"] == 16

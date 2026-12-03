@@ -131,7 +131,7 @@ impl ClientPool {
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(6);
+            .pool_max_idle_per_host(16);
 
         if force_http1 {
             builder = builder.http1_only();

@@ -288,14 +288,21 @@ class AsyncDownloader:
         ]
         rec = self.auto_tuner.evaluate(adapter_dicts)
 
-        for ip, cap in rec.per_adapter_max_conns.items():
-            if hasattr(self.net_manager, "set_adapter_cap"):
-                self.net_manager.set_adapter_cap(ip, cap)
-
         if self.auto_tune_enabled:
+            for ip, cap in rec.per_adapter_max_conns.items():
+                if hasattr(self.net_manager, "set_adapter_cap"):
+                    self.net_manager.set_adapter_cap(ip, cap)
             self.max_concurrency = rec.max_concurrency
             self.segments_per_file = rec.segments_per_file
             self.buffer_size_kb = rec.buffer_size_kb
+        else:
+            active_ads = [a for a in adapters if getattr(a, "is_enabled", True) and getattr(a, "is_up", True)]
+            manual_budget = max(1, int(self.max_concurrency) * int(self.segments_per_file))
+            per_ad = max(1, (manual_budget + len(active_ads) - 1) // max(1, len(active_ads)))
+            for a in active_ads:
+                ip = getattr(a, "ip_address", "")
+                if ip and hasattr(self.net_manager, "set_adapter_cap"):
+                    self.net_manager.set_adapter_cap(ip, per_ad)
 
         return rec
 

@@ -16,8 +16,9 @@ class AutoTuneRecommendation:
 
 
 class SmartAutoTuner:
-    BURST_MAX_SOCKETS_PER_IP = 8
+    BURST_MAX_SOCKETS_PER_IP = 16
     MIN_SOCKETS_PER_IP = 1
+    MAX_PENALTY = 10
 
     def __init__(self):
         self.enabled: bool = True
@@ -51,7 +52,7 @@ class SmartAutoTuner:
         )
         step = 2 if is_socket_pressure else 1
         cur_penalty = self._penalty_by_ip.get(adapter_ip, 0)
-        self._penalty_by_ip[adapter_ip] = min(5, cur_penalty + step)
+        self._penalty_by_ip[adapter_ip] = min(self.MAX_PENALTY, cur_penalty + step)
         self._last_error_ts[adapter_ip] = time.monotonic()
         self._clean_completions[adapter_ip] = 0
 
@@ -70,22 +71,23 @@ class SmartAutoTuner:
         best_bps = ewma if ewma > 64 * 1024 else max(ewma, cur)
         return best_bps / (1024.0 * 1024.0)
 
-    def _safe_sockets_for_adapter(self, adapter: dict, num_active_adapters: int) -> int:
+    def _safe_sockets_for_adapter(
+        self, adapter: dict, num_active_adapters: int, fastest_mbps: float = 0.0
+    ) -> int:
         ip = adapter.get("ip_address", "")
         if self.get_cooldown_remaining(ip) > 0:
             return self.MIN_SOCKETS_PER_IP
 
         speed_mbps = self._adapter_speed_mbps(adapter)
-        if speed_mbps <= 0.1:
-            target = 4 if num_active_adapters == 1 else 3
-        elif speed_mbps < 2.0:
-            target = 2
-        elif speed_mbps < 8.0:
-            target = 4 if num_active_adapters == 1 else 3
+        is_ultra_slow = fastest_mbps >= 2.0 and speed_mbps > 0.0 and speed_mbps < fastest_mbps * 0.10
+        if is_ultra_slow:
+            target = 1
+        elif speed_mbps <= 0.1:
+            target = 8 if num_active_adapters == 1 else 4
         elif speed_mbps < 20.0:
-            target = 6 if num_active_adapters == 1 else 4
+            target = 12 if num_active_adapters == 1 else 6
         elif speed_mbps < 45.0:
-            target = 7 if num_active_adapters == 1 else 5
+            target = 14 if num_active_adapters == 1 else 8
         else:
             target = self.BURST_MAX_SOCKETS_PER_IP
 
@@ -119,9 +121,10 @@ class SmartAutoTuner:
         total_sockets = 0
         total_speed_mbps = 0.0
 
+        fastest_mbps = max((self._adapter_speed_mbps(ad) for ad in active), default=0.0)
         for ad in active:
             ip = ad.get("ip_address", "")
-            cap = self._safe_sockets_for_adapter(ad, len(active))
+            cap = self._safe_sockets_for_adapter(ad, len(active), fastest_mbps)
             per_adapter_caps[ip] = cap
             total_sockets += cap
             total_speed_mbps += self._adapter_speed_mbps(ad)
@@ -134,9 +137,11 @@ class SmartAutoTuner:
             concurrency, segments = 2, 3
         elif total_sockets <= 9:
             concurrency, segments = 3, 3
+        elif total_sockets <= 12:
+            concurrency, segments = 3, 4
         else:
-            concurrency = min(6, max(3, total_sockets // 3))
-            segments = min(6, max(2, total_sockets // concurrency))
+            concurrency = min(6, max(3, total_sockets // 4))
+            segments = min(6, max(3, total_sockets // concurrency))
 
         if total_speed_mbps >= 25.0:
             buffer_kb = 1024
