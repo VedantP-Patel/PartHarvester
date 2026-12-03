@@ -18,6 +18,9 @@ struct TunerState {
     last_error_ts: HashMap<String, Instant>,
     clean_completions: HashMap<String, u32>,
     cooldown_until: HashMap<String, Instant>,
+    aimd_bonus: HashMap<String, u32>,
+    aimd_last_sample: HashMap<String, (Instant, f64, u32)>,
+    aimd_saturated: HashMap<String, bool>,
     last_rec: Option<AutoTuneRecommendation>,
 }
 
@@ -27,7 +30,9 @@ pub struct SmartAutoTuner {
 }
 
 impl SmartAutoTuner {
-    const BURST_MAX_SOCKETS_PER_IP: u32 = 16;
+    const BURST_MAX_SOCKETS_PER_IP: u32 = 24;
+    const MAX_AIMD_BONUS: u32 = 12;
+    const AIMD_PROBE_INTERVAL_SECS: f64 = 4.0;
     const MIN_SOCKETS_PER_IP: u32 = 1;
     const MAX_PENALTY: u32 = 10;
 
@@ -39,6 +44,9 @@ impl SmartAutoTuner {
                 last_error_ts: HashMap::new(),
                 clean_completions: HashMap::new(),
                 cooldown_until: HashMap::new(),
+                aimd_bonus: HashMap::new(),
+                aimd_last_sample: HashMap::new(),
+                aimd_saturated: HashMap::new(),
                 last_rec: None,
             }),
         }
@@ -82,6 +90,11 @@ impl SmartAutoTuner {
         st.penalty_by_ip.insert(ip.to_string(), (cur + step).min(Self::MAX_PENALTY));
         st.last_error_ts.insert(ip.to_string(), Instant::now());
         st.clean_completions.insert(ip.to_string(), 0);
+        // AIMD Multiplicative Decrease on socket pressure / errors
+        if let Some(b) = st.aimd_bonus.get_mut(ip) {
+            *b /= 2;
+        }
+        st.aimd_saturated.insert(ip.to_string(), true);
     }
 
     pub fn penalty_for(&self, ip: Option<&str>) -> u32 {
@@ -179,7 +192,45 @@ impl SmartAutoTuner {
                     }
                 }
             }
-            let cap = target.saturating_sub(penalty).max(Self::MIN_SOCKETS_PER_IP);
+
+            // AIMD Marginal-Gain Controller: probe higher socket counts (+2 every 4s) while
+            // aggregate speed scales >= 10% and no Reset-Guard errors occur; freeze at plateau knee.
+            let mut bonus = *st.aimd_bonus.get(ip).unwrap_or(&0);
+            if !is_ultra_slow && penalty == 0 && speed > 0.2 {
+                let saturated = *st.aimd_saturated.get(ip).unwrap_or(&false);
+                if !saturated && ad.active_connections >= ad.max_concurrency_cap.saturating_sub(2).max(1) {
+                    match st.aimd_last_sample.get(ip).copied() {
+                        Some((last_ts, prev_speed, prev_bonus))
+                            if now.duration_since(last_ts).as_secs_f64() >= Self::AIMD_PROBE_INTERVAL_SECS =>
+                        {
+                            if prev_bonus == bonus {
+                                if bonus == 0 || speed >= prev_speed * 1.10 {
+                                    bonus = (bonus + 2).min(Self::MAX_AIMD_BONUS);
+                                    st.aimd_bonus.insert(ip.clone(), bonus);
+                                    st.aimd_last_sample.insert(ip.clone(), (now, speed, bonus));
+                                } else {
+                                    bonus = bonus.saturating_sub(2);
+                                    st.aimd_bonus.insert(ip.clone(), bonus);
+                                    st.aimd_saturated.insert(ip.clone(), true);
+                                    st.aimd_last_sample.insert(ip.clone(), (now, speed, bonus));
+                                }
+                            } else {
+                                st.aimd_last_sample.insert(ip.clone(), (now, speed, bonus));
+                            }
+                        }
+                        None => {
+                            st.aimd_last_sample.insert(ip.clone(), (now, speed, bonus));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if speed <= 0.1 {
+                st.aimd_saturated.insert(ip.clone(), false);
+            }
+
+            let effective_target = (target + if is_ultra_slow || penalty > 0 { 0 } else { bonus })
+                .min(Self::BURST_MAX_SOCKETS_PER_IP);
+            let cap = effective_target.saturating_sub(penalty).max(Self::MIN_SOCKETS_PER_IP);
             caps.insert(ip.clone(), cap);
             if !is_ultra_slow {
                 total_sockets += cap;
@@ -201,11 +252,13 @@ impl SmartAutoTuner {
             (conc, segs)
         } else {
             let segs = if fast_nets >= 2 { fast_nets.clamp(2, 4) } else { 4 };
-            let conc = (total_sockets / segs).clamp(2, 5);
+            let conc = (total_sockets / segs).clamp(2, 6);
             (conc, segs)
         };
 
-        let buffer_kb = if total_speed >= 25.0 {
+        let buffer_kb = if total_speed >= 80.0 {
+            2048
+        } else if total_speed >= 25.0 {
             1024
         } else if total_speed >= 8.0 {
             512
@@ -311,5 +364,50 @@ mod tests {
         }
         let penalized = tuner.evaluate(&[mk("10.19.27.236", 0.9)]);
         assert_eq!(*penalized.per_adapter_max_conns.get("10.19.27.236").unwrap(), 2);
+    }
+
+    #[test]
+    fn test_aimd_marginal_gain_ramps_and_freezes_on_plateau() {
+        let tuner = SmartAutoTuner::new(true);
+        let mk = |mbps: f64, active: u32, cap: u32| NetworkAdapter {
+            name: "Wi-Fi".to_string(),
+            ip_address: "10.19.27.236".to_string(),
+            is_up: true,
+            has_gateway: true,
+            speed_mbps: 433,
+            friendly_type: "Wi-Fi".to_string(),
+            is_enabled: true,
+            current_speed_bytes: mbps * 1024.0 * 1024.0,
+            ewma_speed_bytes: mbps * 1024.0 * 1024.0,
+            active_connections: active,
+            max_concurrency_cap: cap,
+            allocated_slots: cap,
+            bandwidth_share_pct: 100.0,
+        };
+
+        // Initial sample sets baseline
+        let r0 = tuner.evaluate(&[mk(5.0, 12, 12)]);
+        assert_eq!(*r0.per_adapter_max_conns.get("10.19.27.236").unwrap(), 12);
+
+        // Simulate 5s elapsed with >10% throughput gain -> ramps to 14
+        {
+            let mut st = tuner.state.lock();
+            if let Some(entry) = st.aimd_last_sample.get_mut("10.19.27.236") {
+                entry.0 = Instant::now() - Duration::from_secs(5);
+            }
+        }
+        let r1 = tuner.evaluate(&[mk(5.7, 12, 12)]);
+        assert_eq!(*r1.per_adapter_max_conns.get("10.19.27.236").unwrap(), 14);
+
+        // Simulate 5s elapsed with <1% gain (saturated plateau) -> steps back to 12 & marks saturated
+        {
+            let mut st = tuner.state.lock();
+            if let Some(entry) = st.aimd_last_sample.get_mut("10.19.27.236") {
+                entry.0 = Instant::now() - Duration::from_secs(5);
+            }
+        }
+        let r2 = tuner.evaluate(&[mk(5.72, 14, 14)]);
+        assert_eq!(*r2.per_adapter_max_conns.get("10.19.27.236").unwrap(), 12);
+        assert_eq!(*tuner.state.lock().aimd_saturated.get("10.19.27.236").unwrap(), true);
     }
 }

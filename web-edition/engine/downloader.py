@@ -337,7 +337,7 @@ class AsyncDownloader:
                 per_active_budget = max(base, total_socket_cap // max(1, active_count))
                 size_cap = max(size_cap, per_active_budget)
 
-        return max(1, min(16, size_cap))
+        return max(1, min(24, size_cap))
 
     def _fire_complete_callback(self, task: DownloadTask) -> None:
         if not self.on_complete_callback:

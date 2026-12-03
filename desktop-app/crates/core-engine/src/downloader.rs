@@ -13,11 +13,11 @@ use crate::utils::{extract_candidate_filename, natural_cmp, origin_referer, sani
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use wreq_util::Profile;
 
@@ -121,8 +121,153 @@ pub struct DownloadEngine {
     segment_handles: Arc<Mutex<HashMap<String, Vec<AbortHandle>>>>,
     task_assigned_ip: Arc<Mutex<HashMap<String, String>>>,
     pinned_handoff_ip: Arc<Mutex<HashMap<String, String>>>,
+    disk_space_cache: Arc<Mutex<HashMap<PathBuf, (Instant, u64)>>>,
+    extract_sem: Arc<Semaphore>,
     limiter: Arc<TokenBucketLimiter>,
     queue_notify: Arc<Notify>,
+}
+
+enum DiskWriteMsg {
+    Chunk {
+        seg_idx: usize,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    Flush(oneshot::Sender<std::io::Result<()>>),
+}
+
+struct DiskWriterActor {
+    tx: mpsc::Sender<DiskWriteMsg>,
+}
+
+impl DiskWriterActor {
+    const MAX_COALESCE_BYTES: usize = 16 * 1024 * 1024;
+
+    fn spawn<F>(writer: PositionalWriter, mut on_commit: F) -> Self
+    where
+        F: FnMut(&[(usize, u64, u64)]) + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<DiskWriteMsg>(32);
+        let _ = std::thread::Builder::new()
+            .name("ph-disk-writer".to_string())
+            .spawn(move || {
+                let mut first_err: Option<std::io::Error> = None;
+                let mut batch: Vec<(usize, u64, Vec<u8>)> = Vec::with_capacity(16);
+
+                let mut flush_batch = |batch: &mut Vec<(usize, u64, Vec<u8>)>,
+                                       first_err: &mut Option<std::io::Error>| {
+                    if batch.is_empty() || first_err.is_some() {
+                        batch.clear();
+                        return;
+                    }
+                    batch.sort_by_key(|(_, off, _)| *off);
+                    let mut i = 0;
+                    while i < batch.len() {
+                        let start_off = batch[i].1;
+                        let mut end_off = start_off + batch[i].2.len() as u64;
+                        let mut j = i + 1;
+                        let mut total_len = batch[i].2.len();
+                        while j < batch.len()
+                            && batch[j].1 == end_off
+                            && total_len + batch[j].2.len() <= Self::MAX_COALESCE_BYTES
+                        {
+                            total_len += batch[j].2.len();
+                            end_off += batch[j].2.len() as u64;
+                            j += 1;
+                        }
+                        if j == i + 1 {
+                            let sidx = batch[i].0;
+                            let len = batch[i].2.len() as u64;
+                            match writer.write_at(start_off, &batch[i].2) {
+                                Ok(_) => on_commit(&[(sidx, start_off, len)]),
+                                Err(e) => {
+                                    *first_err = Some(e);
+                                    break;
+                                }
+                            }
+                        } else {
+                            let mut merged = Vec::with_capacity(total_len);
+                            let mut meta = Vec::with_capacity(j - i);
+                            for k in i..j {
+                                meta.push((batch[k].0, batch[k].1, batch[k].2.len() as u64));
+                                merged.extend_from_slice(&batch[k].2);
+                            }
+                            match writer.write_at(start_off, &merged) {
+                                Ok(_) => on_commit(&meta),
+                                Err(e) => {
+                                    *first_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        i = j;
+                    }
+                    batch.clear();
+                };
+
+                while let Some(msg) = rx.blocking_recv() {
+                    match msg {
+                        DiskWriteMsg::Chunk { seg_idx, offset, data } => {
+                            batch.push((seg_idx, offset, data));
+                            let mut flush_reply = None;
+                            while let Ok(nxt) = rx.try_recv() {
+                                match nxt {
+                                    DiskWriteMsg::Chunk { seg_idx: s2, offset: o2, data: d2 } => {
+                                        batch.push((s2, o2, d2));
+                                        let cur_bytes: usize = batch.iter().map(|(_, _, b)| b.len()).sum();
+                                        if cur_bytes >= Self::MAX_COALESCE_BYTES {
+                                            break;
+                                        }
+                                    }
+                                    DiskWriteMsg::Flush(rep) => {
+                                        flush_reply = Some(rep);
+                                        break;
+                                    }
+                                }
+                            }
+                            flush_batch(&mut batch, &mut first_err);
+                            if let Some(rep) = flush_reply {
+                                let res = if let Some(ref e) = first_err {
+                                    Err(std::io::Error::new(e.kind(), e.to_string()))
+                                } else {
+                                    writer.sync_all()
+                                };
+                                let _ = rep.send(res);
+                            }
+                        }
+                        DiskWriteMsg::Flush(rep) => {
+                            flush_batch(&mut batch, &mut first_err);
+                            let res = if let Some(ref e) = first_err {
+                                Err(std::io::Error::new(e.kind(), e.to_string()))
+                            } else {
+                                writer.sync_all()
+                            };
+                            let _ = rep.send(res);
+                        }
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    async fn write(&self, seg_idx: usize, offset: u64, data: Vec<u8>) -> anyhow::Result<()> {
+        self.tx
+            .send(DiskWriteMsg::Chunk { seg_idx, offset, data })
+            .await
+            .map_err(|_| anyhow::anyhow!("Disk writer actor terminated unexpectedly"))
+    }
+
+    async fn flush(&self) -> anyhow::Result<()> {
+        let (rep_tx, rep_rx) = oneshot::channel();
+        self.tx
+            .send(DiskWriteMsg::Flush(rep_tx))
+            .await
+            .map_err(|_| anyhow::anyhow!("Disk writer actor closed before flush"))?;
+        rep_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("Disk writer flush response dropped"))??;
+        Ok(())
+    }
 }
 
 struct SegRuntime {
@@ -164,6 +309,26 @@ impl ActiveSegCoordinator {
         }
     }
 
+    fn active_count(&self) -> usize {
+        self.segs.iter().filter(|s| s.active && !s.completed).count()
+    }
+
+    fn push_slice(&mut self, start_byte: u64, end_byte: u64) -> usize {
+        let idx = self.segs.len();
+        self.segs.push(SegRuntime {
+            start_byte,
+            end_byte,
+            committed_bytes: 0,
+            in_flight: 0,
+            unflushed: 0,
+            speed_bytes_sec: 0.0,
+            started_at: Instant::now(),
+            active: true,
+            completed: false,
+        });
+        idx
+    }
+
     fn range_bounds(&self, idx: usize) -> (u64, u64) {
         self.segs
             .get(idx)
@@ -171,8 +336,8 @@ impl ActiveSegCoordinator {
             .unwrap_or((1, 0))
     }
 
-    fn try_bisect_straggler(&mut self, max_segments: usize) -> Option<(usize, u64, u64)> {
-        if self.segs.len() >= max_segments {
+    fn try_bisect_straggler(&mut self, max_active: usize) -> Option<(usize, u64, u64)> {
+        if self.active_count() >= max_active {
             return None;
         }
         let mut best_idx: Option<usize> = None;
@@ -217,8 +382,8 @@ impl ActiveSegCoordinator {
     }
 
     /// Preemptively takes over the remaining bytes of a severely stalled segment (>4s at <10% of fast_ewma).
-    fn try_preempt_straggler(&mut self, max_segments: usize, fast_ewma: f64) -> Option<(usize, u64, u64, usize)> {
-        if self.segs.len() >= max_segments || fast_ewma < 2.0 * 1024.0 * 1024.0 {
+    fn try_preempt_straggler(&mut self, max_active: usize, fast_ewma: f64) -> Option<(usize, u64, u64, usize)> {
+        if self.active_count() >= max_active || fast_ewma < 2.0 * 1024.0 * 1024.0 {
             return None;
         }
         let slow_cutoff = fast_ewma * 0.10;
@@ -277,7 +442,7 @@ impl DownloadEngine {
     const AUTO_RETRY_BASE_SECS: u64 = 30;
 
     pub fn new(db_path: &Path, legacy_json_path: Option<&Path>) -> anyhow::Result<Arc<Self>> {
-        let store = Arc::new(SqliteStore::open(db_path)?);
+        let store = SqliteStore::open(db_path)?;
         if let Some(leg) = legacy_json_path {
             store.migrate_legacy_json_if_needed(leg);
         }
@@ -346,12 +511,29 @@ impl DownloadEngine {
             segment_handles: Arc::new(Mutex::new(HashMap::new())),
             task_assigned_ip: Arc::new(Mutex::new(HashMap::new())),
             pinned_handoff_ip: Arc::new(Mutex::new(HashMap::new())),
+            disk_space_cache: Arc::new(Mutex::new(HashMap::new())),
+            extract_sem: Arc::new(Semaphore::new(1)),
             limiter,
             queue_notify: Arc::new(Notify::new()),
         });
 
         engine.spawn_background_loops();
         Ok(engine)
+    }
+
+    fn cached_disk_free(&self, dir: &Path) -> u64 {
+        let key = dir.to_path_buf();
+        {
+            let cache = self.disk_space_cache.lock();
+            if let Some(&(ts, free)) = cache.get(&key) {
+                if ts.elapsed() < Duration::from_secs(3) {
+                    return free;
+                }
+            }
+        }
+        let free = platform::available_disk_space(dir).unwrap_or(0);
+        self.disk_space_cache.lock().insert(key, (Instant::now(), free));
+        free
     }
 
     fn spawn_background_loops(self: &Arc<Self>) {
@@ -366,7 +548,7 @@ impl DownloadEngine {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 eng_cp.flush_all_dirty_journals();
                 let snapshot = eng_cp.tasks.lock().clone();
-                let _ = eng_cp.store.save_tasks(&snapshot);
+                eng_cp.store.enqueue_tasks(snapshot);
             }
         });
     }
@@ -395,9 +577,11 @@ impl DownloadEngine {
         if should_write {
             let ivs_opt = self.journals.lock().get(task_id).map(|j| j.intervals.clone());
             if let Some(ivs) = ivs_opt {
-                let _ = self.store.save_task_intervals(task_id, &ivs);
                 if force {
+                    let _ = self.store.save_task_intervals(task_id, &ivs);
                     self.journal_last_flush.lock().insert(task_id.to_string(), Instant::now());
+                } else {
+                    self.store.enqueue_task_intervals(task_id, ivs);
                 }
             }
         }
@@ -408,7 +592,7 @@ impl DownloadEngine {
         for tid in dirty_ids {
             let ivs_opt = self.journals.lock().get(&tid).map(|j| j.intervals.clone());
             if let Some(ivs) = ivs_opt {
-                let _ = self.store.save_task_intervals(&tid, &ivs);
+                self.store.enqueue_task_intervals(&tid, ivs);
                 self.journal_last_flush.lock().insert(tid, Instant::now());
             }
         }
@@ -418,7 +602,8 @@ impl DownloadEngine {
         self.pause_all();
         self.flush_all_dirty_journals();
         let snapshot = self.tasks.lock().clone();
-        let _ = self.store.save_tasks(&snapshot);
+        self.store.enqueue_tasks(snapshot);
+        self.store.flush_pending();
         let _ = self.store.checkpoint_wal(true);
     }
 
@@ -467,7 +652,7 @@ impl DownloadEngine {
     fn compute_effective_segments(&self, file_size: u64) -> usize {
         let (auto_tune, base_segs) = {
             let s = self.settings.lock();
-            (s.auto_tune, s.segments_per_file.clamp(1, 16) as usize)
+            (s.auto_tune, s.segments_per_file.clamp(1, 24) as usize)
         };
         if !auto_tune {
             return base_segs;
@@ -509,7 +694,7 @@ impl DownloadEngine {
                 cap = cap.max(per_active.max(base_segs));
             }
         }
-        cap.clamp(1, 16)
+        cap.clamp(1, 24)
     }
 
     pub async fn add_links(&self, input_text: &str, download_dir: Option<String>) -> Vec<DownloadTask> {
@@ -910,8 +1095,12 @@ impl DownloadEngine {
         } else {
             dl_probe.clone()
         };
-        let disk_free_bytes = platform::available_disk_space(&dl_probe).unwrap_or(0);
-        let extract_disk_free_bytes = platform::available_disk_space(&ext_probe).unwrap_or(disk_free_bytes);
+        let disk_free_bytes = self.cached_disk_free(&dl_probe);
+        let extract_disk_free_bytes = if ext_probe == dl_probe {
+            disk_free_bytes
+        } else {
+            self.cached_disk_free(&ext_probe)
+        };
         let disk_required_bytes = if settings.auto_extract && settings.extract_dir.trim().is_empty() {
             remaining_download.saturating_add(est_total)
         } else {
@@ -1365,27 +1554,45 @@ impl DownloadEngine {
                 return;
             }
 
+            let total_missing: u64 = journal.missing_ranges().iter().map(|&(s, e)| e - s + 1).sum();
+            let desired_chunks = if file_size >= 64 * 1024 * 1024 && work_stealing {
+                (total_missing / (24 * 1024 * 1024))
+                    .clamp(segs_per_file as u64, 64) as usize
+            } else {
+                segs_per_file
+            };
+
             let mut adapters = self
                 .net_mgr
                 .allocate_segments_to_adapters(segs_per_file, &bonding_strategy);
-            let weights: Vec<f64> = adapters
-                .iter()
-                .map(|a| {
-                    a.as_ref()
-                        .map(|ad| ad.ewma_speed_bytes.max(1024.0 * 1024.0))
-                        .unwrap_or(1024.0 * 1024.0)
-                })
-                .collect();
-            let slices = journal.plan_weighted_hole_slices(&weights);
-            if slices.len() != adapters.len() {
+            let all_slices = if desired_chunks > segs_per_file {
+                journal.plan_hole_slices(desired_chunks)
+            } else {
+                let weights: Vec<f64> = adapters
+                    .iter()
+                    .map(|a| {
+                        a.as_ref()
+                            .map(|ad| ad.ewma_speed_bytes.max(1024.0 * 1024.0))
+                            .unwrap_or(1024.0 * 1024.0)
+                    })
+                    .collect();
+                journal.plan_weighted_hole_slices(&weights)
+            };
+
+            let init_count = segs_per_file.min(all_slices.len()).max(1);
+            let initial_slices: Vec<(u64, u64)> = all_slices[..init_count].to_vec();
+            let pending_chunks = Arc::new(Mutex::new(VecDeque::from(
+                all_slices[init_count..].to_vec(),
+            )));
+            if initial_slices.len() != adapters.len() {
                 adapters = self
                     .net_mgr
-                    .allocate_segments_to_adapters(slices.len(), &bonding_strategy);
+                    .allocate_segments_to_adapters(initial_slices.len(), &bonding_strategy);
             }
 
             self.journals.lock().insert(task_id.clone(), journal);
 
-            let seg_models: Vec<Segment> = slices
+            let seg_models: Vec<Segment> = initial_slices
                 .iter()
                 .enumerate()
                 .map(|(i, &(s, e))| Segment {
@@ -1410,35 +1617,95 @@ impl DownloadEngine {
             }
 
             let writer = match PositionalWriter::open(&part_path) {
-                Ok(w) => Arc::new(w),
+                Ok(w) => w,
                 Err(e) => {
                     self.fail_task(&task_id, &e.to_string());
                     return;
                 }
             };
 
-            let coord = Arc::new(Mutex::new(ActiveSegCoordinator::from_slices(&slices)));
-            let sem = Arc::new(Semaphore::new(segs_per_file.max(slices.len())));
+            let coord = Arc::new(Mutex::new(ActiveSegCoordinator::from_slices(&initial_slices)));
+            let coord_cb = Arc::clone(&coord);
+            let journals_cb = Arc::clone(&self.journals);
+            let tasks_cb = Arc::clone(&self.tasks);
+            let store_cb = Arc::clone(&self.store);
+            let jflush_cb = Arc::clone(&self.journal_last_flush);
+            let jdirty_cb = Arc::clone(&self.journal_dirty);
+            let tid_cb = task_id.clone();
+
+            let disk_actor = Arc::new(DiskWriterActor::spawn(writer, move |committed| {
+                {
+                    let mut cg = coord_cb.lock();
+                    for &(seg_idx, _, w_len) in committed {
+                        if let Some(sr) = cg.segs.get_mut(seg_idx) {
+                            sr.in_flight = sr.in_flight.saturating_sub(w_len);
+                            sr.committed_bytes += w_len;
+                        }
+                    }
+                }
+                let mut journals = journals_cb.lock();
+                let mut total_dl_opt = None;
+                let mut enqueue_ivs = None;
+                if let Some(j) = journals.get_mut(&tid_cb) {
+                    for &(_, w_off, w_len) in committed {
+                        if w_len > 0 {
+                            j.add_range(w_off, w_off + w_len - 1);
+                        }
+                    }
+                    total_dl_opt = Some(j.total_downloaded());
+                    let now = Instant::now();
+                    let mut last_map = jflush_cb.lock();
+                    let due = last_map
+                        .get(&tid_cb)
+                        .map(|&t| now.duration_since(t) >= Self::JOURNAL_FLUSH_INTERVAL)
+                        .unwrap_or(true);
+                    if due {
+                        last_map.insert(tid_cb.clone(), now);
+                        jdirty_cb.lock().remove(&tid_cb);
+                        enqueue_ivs = Some(j.intervals.clone());
+                    } else {
+                        jdirty_cb.lock().insert(tid_cb.clone());
+                    }
+                }
+                drop(journals);
+                if let Some(ivs) = enqueue_ivs {
+                    store_cb.enqueue_task_intervals(&tid_cb, ivs);
+                }
+                if let Some(total_dl) = total_dl_opt {
+                    let mut tasks = tasks_cb.lock();
+                    if let Some(t) = tasks.iter_mut().find(|t| t.id == tid_cb) {
+                        t.downloaded_bytes = total_dl;
+                        for &(seg_idx, _, w_len) in committed {
+                            if let Some(s) = t.segments.get_mut(seg_idx) {
+                                s.downloaded_bytes += w_len;
+                                if s.status == "QUEUED" {
+                                    s.status = "DOWNLOADING".to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+
             self.segment_handles.lock().remove(&task_id);
             let mut join_set: tokio::task::JoinSet<anyhow::Result<()>> = tokio::task::JoinSet::new();
 
-            for (idx, &(s_byte, _e_byte)) in slices.iter().enumerate() {
+            for (idx, &(s_byte, _e_byte)) in initial_slices.iter().enumerate() {
                 let seg_ip = adapters
                     .get(idx)
                     .and_then(|a| a.as_ref())
                     .map(|a| a.ip_address.clone())
                     .unwrap_or_else(|| interface_ip.clone());
                 let eng = Arc::clone(&self);
-                let w = Arc::clone(&writer);
+                let da = Arc::clone(&disk_actor);
                 let url = direct_url.clone();
                 let ref_hdr = referer.clone();
                 let tid = task_id.clone();
-                let sem_c = Arc::clone(&sem);
                 let coord_c = Arc::clone(&coord);
+                let pq_c = Arc::clone(&pending_chunks);
 
                 let ah = join_set.spawn(async move {
-                    let _p = sem_c.acquire().await;
-                    eng.download_segment(tid, idx, s_byte, url, ref_hdr, seg_ip, w, buf_kb, coord_c)
+                    eng.download_worker(tid, idx, s_byte, url, ref_hdr, seg_ip, da, buf_kb, coord_c, pq_c, work_stealing)
                         .await
                 });
                 self.segment_handles
@@ -1457,47 +1724,7 @@ impl DownloadEngine {
                 tokio::select! {
                     maybe_res = join_set.join_next() => {
                         match maybe_res {
-                            Some(Ok(Ok(()))) => {
-                                // A segment finished early: steal half of any slow straggler if enabled
-                                if work_stealing {
-                                    let is_dl = self.tasks.lock().iter().any(|t| t.id == task_id && t.status == TaskStatus::Downloading);
-                                    if is_dl {
-                                        if let Some((new_idx, new_start, new_end)) = coord.lock().try_bisect_straggler(16) {
-                                            let best_ad = self.net_mgr.get_best_available_adapter((segs_per_file * 2) as u32);
-                                            let steal_ip = best_ad.as_ref().map(|a| a.ip_address.clone()).unwrap_or_else(|| interface_ip.clone());
-                                            let steal_label = best_ad.as_ref().map(|a| format!("{} ({})", a.friendly_type, a.ip_address));
-                                            {
-                                                let mut tasks = self.tasks.lock();
-                                                if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
-                                                    let cur_mid = new_start - 1;
-                                                    if let Some(parent_seg) = t.segments.iter_mut().find(|s| s.start_byte < new_start && s.end_byte == new_end) {
-                                                        parent_seg.end_byte = cur_mid;
-                                                    }
-                                                    t.segments.push(Segment {
-                                                        index: new_idx,
-                                                        start_byte: new_start,
-                                                        end_byte: new_end,
-                                                        downloaded_bytes: 0,
-                                                        status: "QUEUED".to_string(),
-                                                        assigned_adapter: steal_label,
-                                                        speed_bytes_sec: 0.0,
-                                                    });
-                                                }
-                                            }
-                                            let eng = Arc::clone(&self);
-                                            let w = Arc::clone(&writer);
-                                            let url = direct_url.clone();
-                                            let ref_hdr = referer.clone();
-                                            let tid = task_id.clone();
-                                            let coord_c = Arc::clone(&coord);
-                                            let ah = join_set.spawn(async move {
-                                                eng.download_segment(tid, new_idx, new_start, url, ref_hdr, steal_ip, w, buf_kb, coord_c).await
-                                            });
-                                            self.segment_handles.lock().entry(task_id.clone()).or_default().push(ah);
-                                        }
-                                    }
-                                }
-                            }
+                            Some(Ok(Ok(()))) => {}
                             Some(Ok(Err(e))) => {
                                 last_seg_err = Some(e.to_string());
                                 all_ok = false;
@@ -1508,17 +1735,61 @@ impl DownloadEngine {
                             None => break,
                         }
                     }
-                    _ = tick.tick(), if work_stealing => {
+                    _ = tick.tick() => {
                         let is_dl = self.tasks.lock().iter().any(|t| t.id == task_id && t.status == TaskStatus::Downloading);
                         if !is_dl {
                             continue;
                         }
-                        if let Some(best_ad) = self.net_mgr.get_best_available_adapter((segs_per_file * 2) as u32) {
+                        if let Some(best_ad) = self.net_mgr.get_best_available_adapter(24) {
                             if best_ad.active_connections < best_ad.max_concurrency_cap {
-                                let preempt = coord.lock().try_preempt_straggler(16, best_ad.ewma_speed_bytes);
+                                let steal_ip = best_ad.ip_address.clone();
+                                let steal_label = Some(format!("{} ({})", best_ad.friendly_type, best_ad.ip_address));
+                                let max_workers = self.net_mgr.get_available_adapters()
+                                    .into_iter()
+                                    .filter(|a| a.is_enabled && a.is_up)
+                                    .map(|a| a.max_concurrency_cap as usize)
+                                    .sum::<usize>()
+                                    .clamp(segs_per_file, 24);
+
+                                // Priority 1: pull queued chunk when AIMD ramps socket cap mid-download
+                                if coord.lock().active_count() < max_workers {
+                                    if let Some((nx_s, nx_e)) = pending_chunks.lock().pop_front() {
+                                        let new_idx = coord.lock().push_slice(nx_s, nx_e);
+                                        {
+                                            let mut tasks = self.tasks.lock();
+                                            if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
+                                                t.segments.push(Segment {
+                                                    index: new_idx,
+                                                    start_byte: nx_s,
+                                                    end_byte: nx_e,
+                                                    downloaded_bytes: 0,
+                                                    status: "QUEUED".to_string(),
+                                                    assigned_adapter: steal_label.clone(),
+                                                    speed_bytes_sec: 0.0,
+                                                });
+                                            }
+                                        }
+                                        let eng = Arc::clone(&self);
+                                        let da = Arc::clone(&disk_actor);
+                                        let url = direct_url.clone();
+                                        let ref_hdr = referer.clone();
+                                        let tid = task_id.clone();
+                                        let coord_c = Arc::clone(&coord);
+                                        let pq_c = Arc::clone(&pending_chunks);
+                                        let ah = join_set.spawn(async move {
+                                            eng.download_worker(tid, new_idx, nx_s, url, ref_hdr, steal_ip, da, buf_kb, coord_c, pq_c, work_stealing).await
+                                        });
+                                        self.segment_handles.lock().entry(task_id.clone()).or_default().push(ah);
+                                        continue;
+                                    }
+                                }
+
+                                if !work_stealing {
+                                    continue;
+                                }
+
+                                let preempt = coord.lock().try_preempt_straggler(max_workers, best_ad.ewma_speed_bytes);
                                 if let Some((new_idx, new_start, new_end, old_idx)) = preempt {
-                                    let steal_ip = best_ad.ip_address.clone();
-                                    let steal_label = Some(format!("{} ({})", best_ad.friendly_type, best_ad.ip_address));
                                     {
                                         let mut tasks = self.tasks.lock();
                                         if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
@@ -1543,13 +1814,14 @@ impl DownloadEngine {
                                         }
                                     }
                                     let eng = Arc::clone(&self);
-                                    let w = Arc::clone(&writer);
+                                    let da = Arc::clone(&disk_actor);
                                     let url = direct_url.clone();
                                     let ref_hdr = referer.clone();
                                     let tid = task_id.clone();
                                     let coord_c = Arc::clone(&coord);
+                                    let pq_c = Arc::clone(&pending_chunks);
                                     let ah = join_set.spawn(async move {
-                                        eng.download_segment(tid, new_idx, new_start, url, ref_hdr, steal_ip, w, buf_kb, coord_c).await
+                                        eng.download_worker(tid, new_idx, new_start, url, ref_hdr, steal_ip, da, buf_kb, coord_c, pq_c, work_stealing).await
                                     });
                                     self.segment_handles.lock().entry(task_id.clone()).or_default().push(ah);
                                     continue;
@@ -1579,7 +1851,7 @@ impl DownloadEngine {
                                     let unprobed_idle = best_ad.ewma_speed_bytes == 0.0 && best_ad.active_connections == 0;
                                     let clean_headroom = self.auto_tuner.penalty_for(Some(&best_ad.ip_address)) == 0
                                         && all_warmed
-                                        && active_count < (best_ad.max_concurrency_cap as usize).min(12)
+                                        && active_count < max_workers
                                         && largest_rem >= 8 * 1024 * 1024
                                         && self.tasks.lock().iter().all(|t| t.status != TaskStatus::Queued);
                                     best_ad.ewma_speed_bytes > (2.0_f64 * 1024.0 * 1024.0).max(slowest * 2.2)
@@ -1587,9 +1859,7 @@ impl DownloadEngine {
                                         || clean_headroom
                                 };
                                 if should_steal {
-                                    if let Some((new_idx, new_start, new_end)) = coord.lock().try_bisect_straggler(16) {
-                                        let steal_ip = best_ad.ip_address.clone();
-                                        let steal_label = Some(format!("{} ({})", best_ad.friendly_type, best_ad.ip_address));
+                                    if let Some((new_idx, new_start, new_end)) = coord.lock().try_bisect_straggler(max_workers) {
                                         {
                                             let mut tasks = self.tasks.lock();
                                             if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
@@ -1609,13 +1879,14 @@ impl DownloadEngine {
                                             }
                                         }
                                         let eng = Arc::clone(&self);
-                                        let w = Arc::clone(&writer);
+                                        let da = Arc::clone(&disk_actor);
                                         let url = direct_url.clone();
                                         let ref_hdr = referer.clone();
                                         let tid = task_id.clone();
                                         let coord_c = Arc::clone(&coord);
+                                        let pq_c = Arc::clone(&pending_chunks);
                                         let ah = join_set.spawn(async move {
-                                            eng.download_segment(tid, new_idx, new_start, url, ref_hdr, steal_ip, w, buf_kb, coord_c).await
+                                            eng.download_worker(tid, new_idx, new_start, url, ref_hdr, steal_ip, da, buf_kb, coord_c, pq_c, work_stealing).await
                                         });
                                         self.segment_handles.lock().entry(task_id.clone()).or_default().push(ah);
                                     }
@@ -1627,8 +1898,13 @@ impl DownloadEngine {
             }
 
             self.segment_handles.lock().remove(&task_id);
+            if let Err(e) = disk_actor.flush().await {
+                all_ok = false;
+                if last_seg_err.is_none() {
+                    last_seg_err = Some(e.to_string());
+                }
+            }
             self.flush_journal_if_due(&task_id, true);
-            let _ = writer.sync_all();
 
             let complete = self
                 .journals
@@ -1677,51 +1953,20 @@ impl DownloadEngine {
         }
     }
 
-    fn finish_segment_write(
-        &self,
-        task_id: &str,
-        seg_idx: usize,
-        w_off: u64,
-        w_len: u64,
-        coord: &Mutex<ActiveSegCoordinator>,
-        force_flush: bool,
-    ) {
-        {
-            let mut cg = coord.lock();
-            if let Some(sr) = cg.segs.get_mut(seg_idx) {
-                sr.in_flight = sr.in_flight.saturating_sub(w_len);
-                sr.committed_bytes += w_len;
-            }
-        }
-        let mut journals = self.journals.lock();
-        if let Some(j) = journals.get_mut(task_id) {
-            j.add_range(w_off, w_off + w_len - 1);
-            let total_dl = j.total_downloaded();
-            drop(journals);
-            self.flush_journal_if_due(task_id, force_flush);
-            let mut tasks = self.tasks.lock();
-            if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
-                t.downloaded_bytes = total_dl;
-                if let Some(s) = t.segments.get_mut(seg_idx) {
-                    s.downloaded_bytes += w_len;
-                    s.status = "DOWNLOADING".to_string();
-                }
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
-    async fn download_segment(
+    async fn download_worker(
         &self,
         task_id: String,
-        seg_idx: usize,
-        start: u64,
+        mut seg_idx: usize,
+        mut start: u64,
         url: String,
         referer: String,
         adapter_ip: String,
-        writer: Arc<PositionalWriter>,
+        disk_actor: Arc<DiskWriterActor>,
         buf_kb: usize,
         coord: Arc<Mutex<ActiveSegCoordinator>>,
+        pending_chunks: Arc<Mutex<VecDeque<(u64, u64)>>>,
+        work_stealing: bool,
     ) -> anyhow::Result<()> {
         let client = self
             .link_mgr
@@ -1737,18 +1982,131 @@ impl DownloadEngine {
 
         let flush_threshold = (buf_kb * 1024).max(2 * 1024 * 1024);
 
+        loop {
+            let chunk_res = self
+                .download_segment_slice(
+                    &client,
+                    &task_id,
+                    seg_idx,
+                    start,
+                    &url,
+                    &referer,
+                    &adapter_ip,
+                    &disk_actor,
+                    flush_threshold,
+                    &coord,
+                )
+                .await;
+            chunk_res?;
+
+            let is_dl = self
+                .tasks
+                .lock()
+                .iter()
+                .any(|t| t.id == task_id && t.status == TaskStatus::Downloading);
+            if !is_dl {
+                break;
+            }
+
+            // Pull next queued chunk first over warmed Keep-Alive connection
+            if let Some((nx_s, nx_e)) = pending_chunks.lock().pop_front() {
+                let nx_idx = coord.lock().push_slice(nx_s, nx_e);
+                {
+                    let mut tasks = self.tasks.lock();
+                    if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
+                        t.segments.push(Segment {
+                            index: nx_idx,
+                            start_byte: nx_s,
+                            end_byte: nx_e,
+                            downloaded_bytes: 0,
+                            status: "QUEUED".to_string(),
+                            assigned_adapter: if adapter_ip.is_empty() {
+                                None
+                            } else {
+                                Some(adapter_ip.clone())
+                            },
+                            speed_bytes_sec: 0.0,
+                        });
+                    }
+                }
+                seg_idx = nx_idx;
+                start = nx_s;
+                continue;
+            }
+
+            // Tail phase: steal half of remaining active straggler chunk
+            if work_stealing {
+                let max_w = self
+                    .net_mgr
+                    .get_available_adapters()
+                    .into_iter()
+                    .filter(|a| a.is_enabled && a.is_up)
+                    .map(|a| a.max_concurrency_cap as usize)
+                    .sum::<usize>()
+                    .clamp(4, 24);
+                if let Some((nx_idx, nx_s, nx_e)) = coord.lock().try_bisect_straggler(max_w) {
+                    {
+                        let mut tasks = self.tasks.lock();
+                        if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
+                            let cur_mid = nx_s - 1;
+                            if let Some(parent_seg) = t
+                                .segments
+                                .iter_mut()
+                                .find(|s| s.start_byte < nx_s && s.end_byte == nx_e)
+                            {
+                                parent_seg.end_byte = cur_mid;
+                            }
+                            t.segments.push(Segment {
+                                index: nx_idx,
+                                start_byte: nx_s,
+                                end_byte: nx_e,
+                                downloaded_bytes: 0,
+                                status: "QUEUED".to_string(),
+                                assigned_adapter: if adapter_ip.is_empty() {
+                                    None
+                                } else {
+                                    Some(adapter_ip.clone())
+                                },
+                                speed_bytes_sec: 0.0,
+                            });
+                        }
+                    }
+                    seg_idx = nx_idx;
+                    start = nx_s;
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_segment_slice(
+        &self,
+        client: &wreq::Client,
+        task_id: &str,
+        seg_idx: usize,
+        start: u64,
+        url: &str,
+        referer: &str,
+        adapter_ip: &str,
+        disk_actor: &Arc<DiskWriterActor>,
+        flush_threshold: usize,
+        coord: &Arc<Mutex<ActiveSegCoordinator>>,
+    ) -> anyhow::Result<()> {
         let res = async {
             let (dyn_start, cur_end) = coord.lock().range_bounds(seg_idx);
             if dyn_start > cur_end || start > cur_end {
                 return Ok(());
             }
             let mut req = client
-                .get(&url)
+                .get(url)
                 .header("Range", format!("bytes={start}-{cur_end}"));
             if !referer.is_empty() {
-                req = req.header("Referer", &referer);
+                req = req.header("Referer", referer);
             }
-            if let Some(cf) = self.link_mgr.get_cf_session(&url) {
+            if let Some(cf) = self.link_mgr.get_cf_session(url) {
                 req = req.header("Cookie", &cf.cookie_header);
                 if !cf.user_agent.is_empty() {
                     req = req.header("User-Agent", &cf.user_agent);
@@ -1776,7 +2134,6 @@ impl DownloadEngine {
             let mut net_batch_bytes = 0u64;
             let mut net_batch_ts = Instant::now();
             let mut write_buf: Vec<u8> = Vec::with_capacity(flush_threshold);
-            let mut pending_write: Option<(u64, u64, JoinHandle<std::io::Result<usize>>)> = None;
 
             while let Some(chunk_res) =
                 tokio::time::timeout(Duration::from_secs(15), stream.next()).await?
@@ -1802,19 +2159,6 @@ impl DownloadEngine {
                 }
 
                 if write_buf.len() >= flush_threshold || slice.len() == remaining {
-                    if let Some((pw_off, pw_len, pw_handle)) = pending_write.take() {
-                        match pw_handle.await? {
-                            Ok(_) => self.finish_segment_write(&task_id, seg_idx, pw_off, pw_len, &coord, false),
-                            Err(e) => {
-                                let mut cg = coord.lock();
-                                if let Some(sr) = cg.segs.get_mut(seg_idx) {
-                                    sr.in_flight = sr.in_flight.saturating_sub(pw_len);
-                                }
-                                return Err(e.into());
-                            }
-                        }
-                    }
-
                     let data = std::mem::replace(&mut write_buf, Vec::with_capacity(flush_threshold));
                     let w_off = next_write_off;
                     let w_len = data.len() as u64;
@@ -1826,15 +2170,13 @@ impl DownloadEngine {
                             sr.in_flight += w_len;
                         }
                     }
-                    let w_clone = Arc::clone(&writer);
-                    let handle = tokio::task::spawn_blocking(move || w_clone.write_at(w_off, &data));
-                    pending_write = Some((w_off, w_len, handle));
+                    disk_actor.write(seg_idx, w_off, data).await?;
                 }
 
                 bytes_since += slice.len() as u64;
                 net_batch_bytes += slice.len() as u64;
                 if net_batch_bytes >= 256 * 1024 || net_batch_ts.elapsed() >= Duration::from_millis(100) {
-                    self.net_mgr.record_chunk_transfer(&adapter_ip, net_batch_bytes);
+                    self.net_mgr.record_chunk_transfer(adapter_ip, net_batch_bytes);
                     net_batch_bytes = 0;
                     net_batch_ts = Instant::now();
                 }
@@ -1882,20 +2224,7 @@ impl DownloadEngine {
             }
 
             if net_batch_bytes > 0 {
-                self.net_mgr.record_chunk_transfer(&adapter_ip, net_batch_bytes);
-            }
-
-            if let Some((pw_off, pw_len, pw_handle)) = pending_write.take() {
-                match pw_handle.await? {
-                    Ok(_) => self.finish_segment_write(&task_id, seg_idx, pw_off, pw_len, &coord, false),
-                    Err(e) => {
-                        let mut cg = coord.lock();
-                        if let Some(sr) = cg.segs.get_mut(seg_idx) {
-                            sr.in_flight = sr.in_flight.saturating_sub(pw_len);
-                        }
-                        return Err(e.into());
-                    }
-                }
+                self.net_mgr.record_chunk_transfer(adapter_ip, net_batch_bytes);
             }
 
             if !write_buf.is_empty() {
@@ -1908,20 +2237,7 @@ impl DownloadEngine {
                         sr.in_flight += w_len;
                     }
                 }
-                let w_clone = Arc::clone(&writer);
-                let write_res = tokio::task::spawn_blocking(move || w_clone.write_at(w_off, &write_buf)).await?;
-                match write_res {
-                    Ok(_) => self.finish_segment_write(&task_id, seg_idx, w_off, w_len, &coord, true),
-                    Err(e) => {
-                        let mut cg = coord.lock();
-                        if let Some(sr) = cg.segs.get_mut(seg_idx) {
-                            sr.in_flight = sr.in_flight.saturating_sub(w_len);
-                        }
-                        return Err(e.into());
-                    }
-                }
-            } else {
-                self.flush_journal_if_due(&task_id, true);
+                disk_actor.write(seg_idx, w_off, write_buf).await?;
             }
 
             {
@@ -1939,7 +2255,7 @@ impl DownloadEngine {
                     s.speed_bytes_sec = 0.0;
                 }
             }
-            self.auto_tuner.record_stream_success(Some(&adapter_ip));
+            self.auto_tuner.record_stream_success(Some(adapter_ip));
             Ok(())
         }
         .await;
@@ -1952,8 +2268,8 @@ impl DownloadEngine {
                     sr.speed_bytes_sec = 0.0;
                 }
             }
-            self.flush_journal_if_due(&task_id, true);
-            self.auto_tuner.record_stream_error(Some(&adapter_ip), &e.to_string());
+            self.flush_journal_if_due(task_id, true);
+            self.auto_tuner.record_stream_error(Some(adapter_ip), &e.to_string());
         }
         res
     }
@@ -2125,7 +2441,11 @@ impl DownloadEngine {
                                 .collect();
                             let jobs_arc = Arc::clone(&self.extraction_jobs);
                             let store_arc = Arc::clone(&self.store);
+                            let extract_sem = Arc::clone(&self.extract_sem);
                             tokio::spawn(async move {
+                                let Ok(_permit) = extract_sem.acquire_owned().await else {
+                                    return;
+                                };
                                 let _ = ArchiveExtractor::extract_archive(
                                     first_file,
                                     out_dir,
@@ -2134,7 +2454,7 @@ impl DownloadEngine {
                                     delete_after,
                                     |job| {
                                         jobs_arc.lock().insert(gkey.clone(), job.clone());
-                                        let _ = store_arc.save_extraction_job(&job);
+                                        store_arc.enqueue_extraction_job(job);
                                     },
                                 )
                                 .await;
@@ -2249,6 +2569,73 @@ mod tests {
         assert!(tail_segs >= 6);
 
         eng.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_work_stealing_continues_after_many_completed_segments() {
+        let mut slices = vec![(0u64, 999u64); 20];
+        slices.push((0, 30 * 1024 * 1024 - 1));
+        let mut coord = ActiveSegCoordinator::from_slices(&slices);
+        for i in 0..20 {
+            coord.segs[i].active = false;
+            coord.segs[i].completed = true;
+        }
+        assert_eq!(coord.active_count(), 1);
+        let stolen = coord.try_bisect_straggler(4).expect("must steal even with 20 historical completed segs");
+        assert_eq!(stolen.0, 21);
+        assert_eq!(coord.active_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_disk_writer_actor_coalesces_and_preserves_sha256() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = std::env::temp_dir().join(format!("ph_writer_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let part_path = tmp.join("payload.bin.part");
+        let total_len: usize = 6 * 1024 * 1024;
+        platform::preallocate_sparse_file(&part_path, total_len as u64).unwrap();
+
+        let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let expected_sha = Sha256::digest(&payload).to_vec();
+
+        let writer = PositionalWriter::open(&part_path).unwrap();
+        let journal = Arc::new(Mutex::new(IntervalJournal::new(total_len as u64)));
+        let j_cb = Arc::clone(&journal);
+        let actor = Arc::new(DiskWriterActor::spawn(writer, move |committed| {
+            let mut j = j_cb.lock();
+            for &(_, off, len) in committed {
+                j.add_range(off, off + len - 1);
+            }
+        }));
+
+        // Submit contiguous and out-of-order 512 KiB chunks concurrently across 4 tasks
+        let chunk_sz = 512 * 1024;
+        let mut handles = Vec::new();
+        for w in 0..4usize {
+            let a = Arc::clone(&actor);
+            let p = payload.clone();
+            handles.push(tokio::spawn(async move {
+                let mut idx = w;
+                while idx * chunk_sz < p.len() {
+                    let s = idx * chunk_sz;
+                    let e = (s + chunk_sz).min(p.len());
+                    a.write(w, s as u64, p[s..e].to_vec()).await.unwrap();
+                    idx += 4;
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        actor.flush().await.unwrap();
+        assert!(journal.lock().is_complete());
+
+        let disk_bytes = std::fs::read(&part_path).unwrap();
+        let actual_sha = Sha256::digest(&disk_bytes).to_vec();
+        assert_eq!(actual_sha, expected_sha);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

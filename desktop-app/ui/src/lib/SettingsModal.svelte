@@ -22,7 +22,7 @@
     open: boolean;
     settings: AppSettings;
     onClose: () => void;
-    onSave: (s: AppSettings) => void;
+    onSave: (s: AppSettings) => Promise<void> | void;
     onBrowseFolder: () => Promise<string | null>;
   }
 
@@ -30,12 +30,48 @@
   let { open, settings, onClose, onSave, onBrowseFolder }: Props = $props();
   let draft = $state<AppSettings>(untrack(() => ({ ...settings })));
   let activeTab = $state<'accel' | 'bonding' | 'extract' | 'accounts'>('accel');
+  let saving = $state(false);
+  let wasOpen = false;
 
   $effect(() => {
-    if (open) {
-      draft = { ...settings };
+    if (open && !wasOpen) {
+      draft = untrack(() => ({ ...settings }));
     }
+    wasOpen = open;
   });
+
+  function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+    const n = Math.round(Number(val));
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+  }
+
+  function clampFloat(val: unknown, min: number, max: number, fallback: number): number {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+  }
+
+  async function submitSave() {
+    if (saving) return;
+    saving = true;
+    const normalized: AppSettings = {
+      ...draft,
+      download_dir: String(draft.download_dir ?? '').trim(),
+      extract_dir: String(draft.extract_dir ?? '').trim(),
+      rd_token: String(draft.rd_token ?? '').trim(),
+      max_concurrency: clampInt(draft.max_concurrency, 1, 12, 4),
+      segments_per_file: clampInt(draft.segments_per_file, 1, 24, 4),
+      buffer_size_kb: clampInt(draft.buffer_size_kb, 64, 4096, 256),
+      speed_limit_mbps: clampFloat(draft.speed_limit_mbps, 0, 1000, 0),
+      max_retries: clampInt(draft.max_retries, 1, 10, 5),
+      min_segment_file_size_mb: clampInt(draft.min_segment_file_size_mb, 1, 100, 10),
+    };
+    try {
+      await onSave(normalized);
+      onClose();
+    } finally {
+      saving = false;
+    }
+  }
 
   function handleKeydown(e: KeyboardEvent) {
     if (open && e.key === 'Escape') {
@@ -91,8 +127,8 @@
               <input type="number" min="1" max="12" bind:value={draft.max_concurrency} disabled={draft.auto_tune} />
             </label>
             <label class="field">
-              <span>Segments Per File (1–16)</span>
-              <input type="number" min="1" max="16" bind:value={draft.segments_per_file} disabled={draft.auto_tune} />
+              <span>Segments Per File (1–24)</span>
+              <input type="number" min="1" max="24" bind:value={draft.segments_per_file} disabled={draft.auto_tune} />
             </label>
             <label class="field">
               <span>I/O Buffer Size (KB)</span>
@@ -169,8 +205,10 @@
       </div>
 
       <div class="modal-bottom">
-        <button class="btn btn-secondary" onclick={onClose}>Cancel</button>
-        <button class="btn btn-primary" onclick={() => { onSave(draft); onClose(); }}>Save Settings</button>
+        <button class="btn btn-secondary" onclick={onClose} disabled={saving}>Cancel</button>
+        <button class="btn btn-primary" onclick={submitSave} disabled={saving}>
+          {saving ? 'Saving...' : 'Save Settings'}
+        </button>
       </div>
     </div>
   </div>

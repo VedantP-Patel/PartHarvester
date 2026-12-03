@@ -16,7 +16,9 @@ class AutoTuneRecommendation:
 
 
 class SmartAutoTuner:
-    BURST_MAX_SOCKETS_PER_IP = 16
+    BURST_MAX_SOCKETS_PER_IP = 24
+    MAX_AIMD_BONUS = 12
+    AIMD_PROBE_INTERVAL_SECS = 4.0
     MIN_SOCKETS_PER_IP = 1
     MAX_PENALTY = 10
 
@@ -26,6 +28,9 @@ class SmartAutoTuner:
         self._last_error_ts: Dict[str, float] = {}
         self._clean_completions: Dict[str, int] = {}
         self._cooldown_until: Dict[str, float] = {}
+        self._aimd_bonus: Dict[str, int] = {}
+        self._aimd_last_sample: Dict[str, tuple] = {}
+        self._aimd_saturated: Dict[str, bool] = {}
         self.last_recommendation: Optional[AutoTuneRecommendation] = None
 
     def register_cooldown(self, adapter_ip: Optional[str], seconds: float) -> None:
@@ -55,6 +60,9 @@ class SmartAutoTuner:
         self._penalty_by_ip[adapter_ip] = min(self.MAX_PENALTY, cur_penalty + step)
         self._last_error_ts[adapter_ip] = time.monotonic()
         self._clean_completions[adapter_ip] = 0
+        if adapter_ip in self._aimd_bonus:
+            self._aimd_bonus[adapter_ip] //= 2
+        self._aimd_saturated[adapter_ip] = True
 
     def record_stream_success(self, adapter_ip: Optional[str]) -> None:
         if not adapter_ip:
@@ -99,7 +107,29 @@ class SmartAutoTuner:
             self._penalty_by_ip[ip] = penalty
             self._last_error_ts[ip] = now
 
-        return max(self.MIN_SOCKETS_PER_IP, target - penalty)
+        bonus = self._aimd_bonus.get(ip, 0)
+        active_conns = int(adapter.get("active_connections") or 0)
+        cur_cap = int(adapter.get("max_concurrency_cap") or 0)
+        if not is_ultra_slow and penalty == 0 and speed_mbps > 0.2:
+            if not self._aimd_saturated.get(ip, False) and cur_cap > 0 and active_conns >= max(1, cur_cap - 2):
+                sample = self._aimd_last_sample.get(ip)
+                if sample is None:
+                    self._aimd_last_sample[ip] = (now, speed_mbps, bonus)
+                elif (now - sample[0]) >= self.AIMD_PROBE_INTERVAL_SECS:
+                    _, prev_speed, prev_bonus = sample
+                    if prev_bonus == bonus:
+                        if bonus == 0 or speed_mbps >= prev_speed * 1.10:
+                            bonus = min(self.MAX_AIMD_BONUS, bonus + 2)
+                        else:
+                            bonus = max(0, bonus - 2)
+                            self._aimd_saturated[ip] = True
+                        self._aimd_bonus[ip] = bonus
+                    self._aimd_last_sample[ip] = (now, speed_mbps, bonus)
+        elif speed_mbps <= 0.1:
+            self._aimd_saturated[ip] = False
+
+        effective_target = min(self.BURST_MAX_SOCKETS_PER_IP, target + (0 if is_ultra_slow or penalty > 0 else bonus))
+        return max(self.MIN_SOCKETS_PER_IP, effective_target - penalty)
 
     def evaluate(self, adapters: List[dict]) -> AutoTuneRecommendation:
         active = [a for a in (adapters or []) if a.get("is_enabled") and a.get("is_up")]

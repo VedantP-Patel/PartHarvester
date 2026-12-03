@@ -759,7 +759,17 @@
   open={settingsOpen}
   settings={snap.settings}
   onClose={() => settingsOpen = false}
-  onSave={(s) => invoke('update_settings', { settings: s }).then(refreshStatus)}
+  onSave={async (s) => {
+    try {
+      await invoke('update_settings', { settings: s });
+      if (s.download_dir) downloadDir = s.download_dir;
+      await refreshStatus();
+      addToast('Settings saved.', 'success');
+    } catch (e) {
+      addToast(`Failed to save settings: ${e}`, 'error');
+      throw e;
+    }
+  }}
   onBrowseFolder={browseFolder}
 />
 

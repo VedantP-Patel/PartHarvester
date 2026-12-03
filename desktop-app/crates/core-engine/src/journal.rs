@@ -33,6 +33,17 @@ impl IntervalJournal {
             return;
         }
 
+        // O(1) in-place fast path for sequential appends and extensions at the tail
+        if let Some(last) = self.intervals.last_mut() {
+            if last.1.saturating_add(1) < s {
+                self.intervals.push((s, e));
+                return;
+            } else if s >= last.0 {
+                last.1 = max(last.1, e);
+                return;
+            }
+        }
+
         let mut merged = Vec::with_capacity(self.intervals.len() + 1);
         let mut inserted = false;
 
@@ -209,5 +220,17 @@ mod tests {
         let len0 = slices[0].1 - slices[0].0 + 1;
         let len1 = slices[1].1 - slices[1].0 + 1;
         assert!(len0 > len1 * 10);
+    }
+
+    #[test]
+    fn test_tail_append_fast_path_coalesces_seamlessly() {
+        let mut j = IntervalJournal::new(10000);
+        j.add_range(0, 999);
+        j.add_range(1000, 1999); // contiguous tail extend
+        j.add_range(3000, 3999); // disjoint tail append
+        j.add_range(3500, 4499); // overlapping tail extend
+        assert_eq!(j.intervals, vec![(0, 1999), (3000, 4499)]);
+        j.add_range(2000, 2999); // bridge gap cleanly
+        assert_eq!(j.intervals, vec![(0, 4499)]);
     }
 }

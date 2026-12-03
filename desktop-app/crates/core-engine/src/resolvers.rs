@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -42,28 +42,92 @@ pub struct CfSessionOverride {
     pub captured_at: Instant,
 }
 
-/// DNS resolver that keeps only IPv4 A records when sockets are bound to an IPv4 interface,
-/// preventing Windows Happy Eyeballs stalls across dual-stack adapters.
-#[derive(Clone, Default)]
-struct Ipv4OnlyResolver;
+/// Caching round-robin DNS resolver that stripes multi-homed CDN edge IPs across connections,
+/// avoids blocking DNS lookups on every connect (60s TTL), and respects IPv4-bound interfaces.
+#[derive(Clone)]
+struct CachedStripedDnsResolver {
+    ipv4_only: bool,
+    cache: Arc<Mutex<HashMap<String, (Instant, Vec<SocketAddr>, usize)>>>,
+}
 
-impl Resolve for Ipv4OnlyResolver {
+impl CachedStripedDnsResolver {
+    const TTL: Duration = Duration::from_secs(60);
+
+    fn new(ipv4_only: bool, cache: Arc<Mutex<HashMap<String, (Instant, Vec<SocketAddr>, usize)>>>) -> Self {
+        Self { ipv4_only, cache }
+    }
+
+    fn rotate_addrs(addrs: &[SocketAddr], cursor: usize) -> Vec<SocketAddr> {
+        if addrs.len() <= 1 {
+            return addrs.to_vec();
+        }
+        let n = addrs.len();
+        let shift = cursor % n;
+        let mut rotated = Vec::with_capacity(n);
+        rotated.extend_from_slice(&addrs[shift..]);
+        rotated.extend_from_slice(&addrs[..shift]);
+        rotated
+    }
+
+    fn order_addrs(raw: impl Iterator<Item = SocketAddr>, ipv4_only: bool) -> Vec<SocketAddr> {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for addr in raw {
+            if addr.is_ipv4() {
+                v4.push(addr);
+            } else if !ipv4_only {
+                v6.push(addr);
+            }
+        }
+        if ipv4_only {
+            return v4;
+        }
+        v4.extend(v6);
+        v4
+    }
+}
+
+impl Resolve for CachedStripedDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let ipv4_only = self.ipv4_only;
+        let cache = Arc::clone(&self.cache);
         Box::pin(async move {
             let host = name.as_str().to_string();
-            let addrs = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<_>> {
-                let iter = (host.as_str(), 0).to_socket_addrs()?;
-                Ok(iter.filter(|a| a.is_ipv4()).collect())
+            {
+                let mut guard = cache.lock();
+                if let Some((ts, addrs, cursor)) = guard.get_mut(&host) {
+                    if ts.elapsed() < Self::TTL && !addrs.is_empty() {
+                        let out = Self::rotate_addrs(addrs, *cursor);
+                        *cursor = cursor.wrapping_add(1);
+                        return Ok(Box::new(out.into_iter()) as Addrs);
+                    }
+                }
+            }
+
+            let host_lookup = host.clone();
+            let addrs = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<SocketAddr>> {
+                let iter = (host_lookup.as_str(), 0).to_socket_addrs()?;
+                Ok(Self::order_addrs(iter, ipv4_only))
             })
             .await
             .map_err(|e| anyhow!("DNS join error: {e}"))??;
-            Ok(Box::new(addrs.into_iter()) as Addrs)
+
+            let out = if !addrs.is_empty() {
+                let mut guard = cache.lock();
+                guard.insert(host, (Instant::now(), addrs.clone(), 1));
+                addrs
+            } else {
+                addrs
+            };
+            Ok(Box::new(out.into_iter()) as Addrs)
         })
     }
 }
 
 pub struct ClientPool {
     clients: Mutex<HashMap<(Option<String>, Profile, bool, bool), Client>>,
+    dns_cache_v4: Arc<Mutex<HashMap<String, (Instant, Vec<SocketAddr>, usize)>>>,
+    dns_cache_dual: Arc<Mutex<HashMap<String, (Instant, Vec<SocketAddr>, usize)>>>,
 }
 
 impl Default for ClientPool {
@@ -76,6 +140,8 @@ impl ClientPool {
     pub fn new() -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            dns_cache_v4: Arc::new(Mutex::new(HashMap::new())),
+            dns_cache_dual: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -130,8 +196,12 @@ impl ClientPool {
             .cookie_store(true)
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(16);
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_recv_buffer_size(2 * 1024 * 1024)
+            .tcp_happy_eyeballs_timeout(Duration::from_millis(250))
+            .pool_idle_timeout(Duration::from_secs(45))
+            .pool_max_idle_per_host(24);
 
         if force_http1 {
             builder = builder.http1_only();
@@ -145,8 +215,14 @@ impl ClientPool {
             if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
                 builder = builder
                     .local_addresses(Some(v4), None)
-                    .dns_resolver(Ipv4OnlyResolver);
+                    .dns_resolver(CachedStripedDnsResolver::new(true, Arc::clone(&self.dns_cache_v4)));
+            } else {
+                builder = builder
+                    .dns_resolver(CachedStripedDnsResolver::new(false, Arc::clone(&self.dns_cache_dual)));
             }
+        } else {
+            builder = builder
+                .dns_resolver(CachedStripedDnsResolver::new(false, Arc::clone(&self.dns_cache_dual)));
         }
 
         let client = builder.build()?;
@@ -1376,5 +1452,23 @@ mod tests {
         assert_eq!(attrs.get("code").map(String::as_str), Some("5yvbriimv85d"));
         assert_eq!(attrs.get("method").map(String::as_str), Some("Free download"));
         assert_eq!(attrs.get("has-captcha").map(String::as_str), Some("false"));
+    }
+
+    #[test]
+    fn test_cached_striped_dns_rotation_and_ipv4_filtering() {
+        let a1: SocketAddr = "172.67.71.54:0".parse().unwrap();
+        let a2: SocketAddr = "104.26.0.54:0".parse().unwrap();
+        let a6: SocketAddr = "[2606:4700::1]:0".parse().unwrap();
+
+        let only_v4 = CachedStripedDnsResolver::order_addrs([a6, a1, a2].into_iter(), true);
+        assert_eq!(only_v4, vec![a1, a2]);
+
+        let dual = CachedStripedDnsResolver::order_addrs([a6, a1, a2].into_iter(), false);
+        assert_eq!(dual, vec![a1, a2, a6]);
+
+        let r0 = CachedStripedDnsResolver::rotate_addrs(&[a1, a2], 0);
+        let r1 = CachedStripedDnsResolver::rotate_addrs(&[a1, a2], 1);
+        assert_eq!(r0, vec![a1, a2]);
+        assert_eq!(r1, vec![a2, a1]);
     }
 }

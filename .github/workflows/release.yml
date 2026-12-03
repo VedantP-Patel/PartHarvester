@@ -87,10 +87,12 @@ jobs:
             Cross-platform native desktop builds (Windows & Linux) + bundled Svelte UI.
 
             Highlights in this release:
-            - Multi-connection Auto-Tune optimization & tail segment harvesting (fixes throughput caps on per-connection-throttled CDNs)
-            - FileKeeper (`filekeeper.net`) direct resolver & JIT cache refresh
-            - DataNodes TLS profile rotation, `GET 302` flow fix, and Cloudflare Turnstile fail-fast detection
-            - Manual socket cap enforcement & pipelined positional disk writes
-            - Dismissible Archive Unpacking banner with WinRAR + 7-Zip auto-extraction support
+            - Fixed Settings modal resetting user edits every 300ms during active telemetry ticks + async save toasts
+            - Dedicated DiskWriterActor with 16MB sequential coalescing (eliminates NTFS write stalls & fragmentation)
+            - Pull-based ChunkWorkQueue + Keep-Alive worker pool & active-worker work-stealing (never stalls mid-file)
+            - AIMD marginal-gain Auto-Tuner (ramps up to 24 clean sockets to saturate line rate on throttled CDNs)
+            - Cached round-robin DNS striping (`CachedStripedDnsResolver`) + `TCP_NODELAY`, `2MB` `SO_RCVBUF`, Keep-Alive
+            - O(1) tail journal + non-blocking background SQLite writer thread + serialized archive extraction queue
+            - FileKeeper (`filekeeper.net`) direct resolver, DataNodes TLS rotation / Turnstile detection, WinRAR + 7-Zip unpacker
           releaseDraft: false
           prerelease: false

@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "partharvester-tauri"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "core-engine",
  "serde",

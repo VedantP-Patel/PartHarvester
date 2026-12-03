@@ -3,14 +3,40 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Default)]
+struct PersistMailbox {
+    tasks: Option<Vec<DownloadTask>>,
+    intervals: HashMap<String, Vec<(u64, u64)>>,
+    extractions: HashMap<String, ExtractionJob>,
+    stopped: bool,
+    flushed_seq: u64,
+    enqueued_seq: u64,
+}
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    mailbox: (Arc<(StdMutex<PersistMailbox>, Condvar)>, Mutex<Option<std::thread::JoinHandle<()>>>),
+}
+
+impl Drop for SqliteStore {
+    fn drop(&mut self) {
+        let (pair, handle_lock) = &self.mailbox;
+        {
+            let mut m = pair.0.lock().unwrap();
+            m.stopped = true;
+            pair.1.notify_all();
+        }
+        if let Some(h) = handle_lock.lock().take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl SqliteStore {
-    pub fn open(db_path: &Path) -> rusqlite::Result<Self> {
+    pub fn open(db_path: &Path) -> rusqlite::Result<Arc<Self>> {
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -56,9 +82,96 @@ impl SqliteStore {
                  error TEXT
              );",
         )?;
-        Ok(Self {
+        let pair = Arc::new((StdMutex::new(PersistMailbox::default()), Condvar::new()));
+        let store = Arc::new(Self {
             conn: Mutex::new(conn),
-        })
+            mailbox: (Arc::clone(&pair), Mutex::new(None)),
+        });
+        let pair_bg = Arc::clone(&pair);
+        let store_bg = Arc::downgrade(&store);
+        let handle = std::thread::Builder::new()
+            .name("ph-sqlite-writer".to_string())
+            .spawn(move || {
+                loop {
+                    let (tasks_opt, ivs_map, ex_map, seq) = {
+                        let mut guard = pair_bg.0.lock().unwrap();
+                        while guard.tasks.is_none()
+                            && guard.intervals.is_empty()
+                            && guard.extractions.is_empty()
+                            && !guard.stopped
+                        {
+                            guard = pair_bg.1.wait(guard).unwrap();
+                        }
+                        if guard.stopped
+                            && guard.tasks.is_none()
+                            && guard.intervals.is_empty()
+                            && guard.extractions.is_empty()
+                        {
+                            break;
+                        }
+                        (
+                            guard.tasks.take(),
+                            std::mem::take(&mut guard.intervals),
+                            std::mem::take(&mut guard.extractions),
+                            guard.enqueued_seq,
+                        )
+                    };
+                    let Some(st) = store_bg.upgrade() else {
+                        break;
+                    };
+                    if let Some(tasks) = tasks_opt {
+                        let _ = st.save_tasks(&tasks);
+                    }
+                    for (tid, ivs) in ivs_map {
+                        let _ = st.save_task_intervals(&tid, &ivs);
+                    }
+                    for (_, job) in ex_map {
+                        let _ = st.save_extraction_job(&job);
+                    }
+                    {
+                        let mut guard = pair_bg.0.lock().unwrap();
+                        guard.flushed_seq = seq;
+                        pair_bg.1.notify_all();
+                    }
+                }
+            })
+            .ok();
+
+        *store.mailbox.1.lock() = handle;
+        Ok(store)
+    }
+
+    pub fn enqueue_tasks(&self, tasks: Vec<DownloadTask>) {
+        let (pair, _) = &self.mailbox;
+        let mut g = pair.0.lock().unwrap();
+        g.tasks = Some(tasks);
+        g.enqueued_seq += 1;
+        pair.1.notify_one();
+    }
+
+    pub fn enqueue_task_intervals(&self, task_id: &str, intervals: Vec<(u64, u64)>) {
+        let (pair, _) = &self.mailbox;
+        let mut g = pair.0.lock().unwrap();
+        g.intervals.insert(task_id.to_string(), intervals);
+        g.enqueued_seq += 1;
+        pair.1.notify_one();
+    }
+
+    pub fn enqueue_extraction_job(&self, job: ExtractionJob) {
+        let (pair, _) = &self.mailbox;
+        let mut g = pair.0.lock().unwrap();
+        g.extractions.insert(job.group_key.clone(), job);
+        g.enqueued_seq += 1;
+        pair.1.notify_one();
+    }
+
+    pub fn flush_pending(&self) {
+        let (pair, _) = &self.mailbox;
+        let mut g = pair.0.lock().unwrap();
+        let target = g.enqueued_seq;
+        while g.flushed_seq < target && !g.stopped {
+            g = pair.1.wait(g).unwrap();
+        }
     }
 
     pub fn migrate_legacy_json_if_needed(&self, legacy_json_path: &Path) {
