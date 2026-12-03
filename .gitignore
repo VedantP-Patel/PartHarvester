@@ -36,12 +36,14 @@ htmlcov/
 download_session.json
 download_session.json.bak
 download_session.json.tmp
+*.json.migrated
 *.db
 *.db-shm
 *.db-wal
 *.part
 *.part.meta
 *.tmp
+*.log
 scratch/
 *.bin
 *.rar
@@ -54,6 +56,8 @@ desktop-app/target/
 desktop-app/crates/tauri-app/gen/
 desktop-app/ui/node_modules/
 desktop-app/ui/dist/
+desktop-app/ui/.vite/
+*.tsbuildinfo
 
 # Operating System
 .DS_Store

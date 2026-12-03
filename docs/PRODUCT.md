@@ -12,15 +12,15 @@ Primary user is a high-speed PC gamer and repack collector on Windows downloadin
 
 ## Product Purpose
 
-PartHarvester automates and accelerates the entire multi-part repack download lifecycle. It eliminates manual link management by ingesting and decrypting encrypted pastebins in under 1 second, bypasses Cloudflare-protected hosters via Chrome TLS impersonation, aggregates all active local network adapters into a unified download pipe via local socket binding, balances concurrency slots dynamically using EWMA throughput, detects straggling parts and steals work onto idle fast connections, and unpacks the finished split archives using 7-Zip into a clean, ready-to-install folder.
+PartHarvester automates and accelerates the entire multi-part repack download lifecycle across both the **Native Desktop App (`v2.2.0`, Rust + Tauri v2 + Svelte 5)** and the zero-build **Python Web Edition (`web-edition/`)**. It decrypts encrypted pastebins in under a second, bypasses Cloudflare-protected hosters and multi-step countdown gates via TLS fingerprint rotation and optional browser challenge verification, aggregates active local network adapters alongside AIMD marginal-gain multi-connection scaling (up to 24 sockets per healthy adapter), pulls chunks cleanly via a Keep-Alive `ChunkWorkQueue` into a coalescing `DiskWriterActor`, and sequentially unpacks finished split archives via 7-Zip or WinRAR / UnRAR.
 
 ## Positioning
 
 Unlike conventional browser download managers or generic torrent clients:
 1. **Zero-Knowledge 1-Click Ingestion:** Native client-side AES-256-GCM decryption of `paste.fitgirl-repacks.site/?id#key` in under a second with zero copy-pasting of individual URLs.
-2. **True Hardware Combinational Net:** Outsmarting Windows single-gateway route metric limitation by binding worker sockets directly to distinct physical and tethered IPv4 adapters (`CURLOPT_INTERFACE`), safely multiplying bandwidth across distinct public IP rate-limit budgets.
-3. **TurboBond Autonomous Scheduling:** Continuous EWMA throughput tracking, adaptive concurrency slot allocation with anti-429 per-IP caps, and autonomous straggler work-stealing via HTTP Range resumption.
-4. **Standalone Local Zero-Build Execution:** Pure Python FastAPI + native HTML5/CSS3/Vanilla JS web interface with sub-second WebSocket telemetry, runnable instantly via 1-click batch launcher without Node.js, npm, or heavy framework builds.
+2. **True Hardware Combinational Net:** Outsmarting Windows single-gateway route metric limitation by binding worker sockets directly to distinct physical and tethered IPv4 adapters (`local_addresses` / `CURLOPT_INTERFACE`) when 2+ adapters are active, while defaulting safely to System Default on single-NIC/VPN setups.
+3. **AIMD Auto-Tune & Pull-Based Chunk Engine:** Continuous marginal-gain socket probing (overcoming per-connection CDN throttling cleanly via Reset-Guard), cached round-robin edge-IP DNS striping, `DiskWriterActor` 16 MiB sequential extent coalescing, and non-blocking SQLite WAL persistence.
+4. **Dual-Runtime Delivery:** Ship pre-built native Windows/Linux installers with zero runtime dependencies (`desktop-app/`) plus a standalone zero-build Python FastAPI + vanilla HTML/CSS/JS edition (`web-edition/`) runnable on Windows, Linux, and macOS.
 
 ## Operating Context
 
@@ -32,16 +32,14 @@ Unlike conventional browser download managers or generic torrent clients:
 
 - **Capabilities:**
   - Automated PrivateBin v2 payload retrieval, Base58 key decoding, compact JSON AAD verification, and zlib decompression.
-  - FuckingFast HTMX POST `/f/{id}/go` protocol traversal, JA4 Chrome fingerprint impersonation, direct `dl.fuckingfast.co` binary stream extraction, and 404 dead link detection.
-  - DataNodes and Real-Debrid API unrestrictor support.
-  - Resumable HTTP Range streaming with sparse `.part` checkpointing.
-  - Dynamic network adapter enumeration via `psutil`, EWMA speed calculations, and adaptive quota distribution.
-  - Autonomous straggler work-stealing watchdog and manual 1-click "⚡ Switch Net" per-task adapter hand-off.
-  - Automated regex multi-part sequence completeness verification and background multithreaded 7-Zip extraction (`7z.exe x -y -mmt=on`).
+  - FuckingFast (`fuckingfast.co`), FileKeeper (`filekeeper.net`), DataNodes (`datanodes.to` `GET 302` + Turnstile CAPTCHA fail-fast), PixelDrain, MediaFire, Real-Debrid API, and interactive desktop `cf_verify` Cloudflare cookie bridging.
+  - Resumable multi-segment `IntervalJournal` + OS sparse range recovery (`FSCTL_QUERY_ALLOCATED_RANGES` / `lseek(SEEK_DATA)`) with coalesced `DiskWriterActor` sequential I/O and background SQLite WAL persistence.
+  - Dynamic network adapter enumeration, EWMA speed tracking, AIMD marginal-gain probing (up to 24 sockets), pull-based `ChunkWorkQueue` workers, active straggler bisection, and manual 1-click adapter hand-off.
+  - Automated regex multi-part sequence verification, serialized 7-Zip (`-mmt=on`) or WinRAR / UnRAR extraction with cross-drive output directory support, dismissible extraction cards, and `.sfv` verification.
 - **Constraints:**
-  - Pure zero-npm standalone stack: all frontend assets must remain vanilla HTML5, CSS3, and JavaScript served statically from FastAPI.
-  - Mission-control single-screen vertical density: critical metrics (bandwidth, adapter health, active streams, and download table) must fit seamlessly within a standard viewport without unnecessary vertical scrolling.
-  - Zero disruption to active verified download pipelines.
+  - Desktop UI (`desktop-app/ui/`) keeps `SettingsModal` edits isolated from 300ms telemetry snapshots (`untrack` + `wasOpen`), and `web-edition` frontend assets remain zero-npm HTML5/CSS3/vanilla JS.
+  - Mission-control single-screen vertical density fits a 1080p viewport cleanly without sacrificing clarity.
+  - Persistent crash-safe checkpoints across pauses, retries, and JIT expired-URL re-resolution.
 
 ## Brand Commitments
 
@@ -51,11 +49,9 @@ Unlike conventional browser download managers or generic torrent clients:
 
 ## Evidence on Hand
 
-- Verified live PrivateBin AES-256-GCM decryptor (`resolvers/privatebin.py`).
-- Verified live FuckingFast HTMX resolver extracting 1.95 GB / 2.00 GB streams with Range 206 (`resolvers/fuckingfast.py`).
-- Verified multi-adapter bonding engine and EWMA bandwidth tracker (`engine/network.py`).
-- Verified autonomous work-stealing downloader (`engine/downloader.py`).
-- Complete 44/44 `web-edition` pytest suite (`web-edition/tests/`) and 9/9 `desktop-app` Rust core-engine tests (`desktop-app/crates/core-engine/`).
+- Verified PrivateBin AES-256-GCM decryptor, FuckingFast, FileKeeper (`edge01.fetchio.cc`), and DataNodes (`GET 302` / Turnstile) resolvers (`desktop-app/crates/core-engine/src/resolvers.rs` & `web-edition/resolvers/`).
+- Verified `DiskWriterActor` sequential coalescing + SHA-256 integrity, `AIMD` probing, `CachedStripedDnsResolver`, and `ChunkWorkQueue` active work-stealing.
+- Complete **49/49 `web-edition` pytest suite** (`web-edition/tests/`) and **28/28 `desktop-app` Rust core-engine tests** (`desktop-app/crates/core-engine/`), shipped as **GitHub Release `v2.2.0`** (Windows `.exe`/`.msi` + Linux `.AppImage`/`.deb`/`.rpm`).
 
 ## Product Principles
 

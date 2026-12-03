@@ -139,6 +139,9 @@ The color system utilizes a calibrated dark slate canvas with four functional ch
 - **Action Buttons**: Unified height hierarchy (`34px` for primary ingest, `32px` for secondary batch controls, `26px` for inline table actions).
 - **Toggle Switch**: Accessible custom toggle switch (`36px` x `20px` track, `14px` thumb) with distinct focus ring and smooth slide animation.
 - **Table Data Grid**: Compact table layout with `py-1` density, sticky header, hover highlights, and fixed-width action columns.
+- **Desktop Telemetry Banners & Modals (`desktop-app/ui/`)**:
+  - **Tabbed `SettingsModal.svelte`**: Organizes settings across `Acceleration` (Smart Auto-Tune + manual overrides up to 24 segments/file), `Combinational Net`, `Extraction & Files` (with cross-drive folder picker), and `Accounts` (Real-Debrid token); initializes draft strictly on modal open (`wasOpen` + `untrack`) so background 300ms telemetry ticks never overwrite edits.
+  - **Action Banners**: `TurboBond Hand-Off`, `Low Disk Space Warning`, `Cloudflare Challenge Detected` (`Verify in Browser` + `Apply Cookies & Retry`), and **Dismissible `Archive Unpacking` cards** (`×` dismiss button + inline failure diagnostics).
 
 ## Do's and Don'ts
 ### Do:

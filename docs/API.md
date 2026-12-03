@@ -1,6 +1,6 @@
-# 📡 PartHarvester API & WebSocket Protocol Reference
+# 📡 PartHarvester API, WebSocket & Desktop IPC Reference
 
-PartHarvester exposes a RESTful API and a real-time WebSocket telemetry stream for local web clients and automation scripts.
+PartHarvester exposes a RESTful API and real-time WebSocket stream in **Web Edition**, and typed Tauri v2 IPC commands + event telemetry in **Desktop Edition (`v2.2.0`)**.
 
 Base URL (Web Edition): `http://localhost:5000` *(automatically probes ports `5000..5025` if `5000` is occupied or reserved by Windows Hyper-V/WSL2)*
 
@@ -76,14 +76,19 @@ Returns overall metrics, task queue, active adapters, and extraction jobs.
 
 ---
 
-### 1.3 Queue Controls
+### 1.3 Queue & Folder Controls
 - **`POST /api/pause/{task_id}`**: Pauses a specific download task.
 - **`POST /api/resume/{task_id}`**: Resumes a paused or failed task.
 - **`POST /api/pause-all`**: Pauses all active downloads.
 - **`POST /api/resume-all`**: Resumes all paused downloads.
 - **`POST /api/retry-failed`**: Re-queues all failed downloads.
+- **`POST /api/queue/sort`**: Sorts queue items by filename, progress, size, or status (`criterion`).
+- **`POST /api/queue/reorder/{task_id}`**: Moves a task (`top`, `up`, `down`).
+- **`POST /api/queue/clear-completed`**: Removes completed entries from the queue view.
 - **`DELETE /api/task/{task_id}?delete_file=false`**: Cancels and removes a download item (set `delete_file=true` to also delete its `.part` / downloaded file from disk).
 - **`POST /api/queue/clear-all?delete_files=false`**: Clears the queue (set `delete_files=true` to also delete local files on disk).
+- **`POST /api/open-folder`**: Opens the configured download directory in the OS file explorer.
+- **`POST /api/open-file/{task_id}`**: Reveals or opens a task's downloaded `.part` or completed file.
 
 ---
 
@@ -121,12 +126,16 @@ Manually switches an active download to a specific network adapter with seamless
 
 ### 1.5 Application Settings
 - **`GET /api/settings`**: Retrieves current settings.
-- **`POST /api/settings`**: Updates settings.
+- **`POST /api/settings`**: Updates engine settings and reapplies auto-tune / manual caps.
   - **Request Body**:
     ```json
     {
       "download_dir": "D:\\Downloads\\Games",
-      "max_concurrency": 5,
+      "auto_tune": true,
+      "max_concurrency": 4,
+      "segments_per_file": 4,
+      "buffer_size_kb": 256,
+      "work_stealing_enabled": true,
       "auto_extract": true,
       "rd_token": "YOUR_REAL_DEBRID_TOKEN"
     }
@@ -135,7 +144,7 @@ Manually switches an active download to a specific network adapter with seamless
 ---
 
 ### 1.6 Manual Extraction Trigger
-**`POST /api/extract/{group_prefix}`**
+**`POST /api/extract/{group_key}`**
 
 Triggers **7-Zip** or **WinRAR / UnRAR** unpacking for a completed multi-part archive group.
 
@@ -192,4 +201,19 @@ The server broadcasts live telemetry packets every **300ms** to all connected cl
   }
 }
 ```
+
+---
+
+## 3. Desktop App Tauri v2 IPC Commands & Telemetry
+
+**Frontend Event Stream:** `listen('telemetry', handler)` receives `TelemetrySnapshot` payloads emitted every **300 ms** (`metrics.cf_challenge_url`, `metrics.disk_free_bytes`, `metrics.disk_required_bytes`, `metrics.extract_disk_free_bytes`, `settings`, `tasks`, `adapters`, `groups`, `extraction_jobs`, `handoff_events`).
+
+### Registered `#[tauri::command]` Handlers (`desktop-app/crates/tauri-app/src/main.rs`)
+
+| Category | Commands |
+| :--- | :--- |
+| **Queue & Ingestion** | `get_status`, `add_links`, `pause_task`, `resume_task`, `remove_task`, `pause_all`, `resume_all`, `retry_failed`, `reorder_task`, `sort_queue`, `clear_completed`, `clear_all` |
+| **Combinational Net & Settings** | `toggle_adapter`, `handoff_task`, `update_settings` |
+| **Filesystem, Extraction & SFV** | `open_folder`, `reveal_task_file`, `manual_extract`, `dismiss_extraction_job`, `verify_sfv` |
+| **Cloudflare Challenge Bridge** | `open_cf_verify` (opens `cf_verify` webview window), `capture_cf_cookies` (extracts cookies, applies override & retries failed tasks) |
 

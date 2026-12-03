@@ -10,44 +10,48 @@ PartHarvester ships in two editions sharing a unified core architecture (`web-ed
 
 ```mermaid
 flowchart TD
-    subgraph Ingestion [1. Ingestion & Cryptography]
-        RawInput["User Input (paste.fitgirl-repacks.site or Raw Links)"] --> Parser["LinkManager.ingest_input()"]
+    subgraph Ingestion ["1. Ingestion & Cryptography"]
+        RawInput["User Input (PrivateBin or Raw Links)"] --> Parser["LinkManager.ingest_input()"]
         Parser -->|PrivateBin URL| PBDec["AES-256-GCM Decryptor"]
         Parser -->|Direct / Plaintext| Extractor["Regex Link Extractor"]
         PBDec --> Queue["Normalized Task Queue"]
         Extractor --> Queue
     end
 
-    subgraph NetworkLayer [2. Combinational Net Engine]
-        NetMgr["NetworkManager (psutil)"] --> Enum["Enumerate IPv4 Interfaces"]
-        Enum --> Adapters["Active Adapters (Wi-Fi, USB 5G, Ethernet)"]
-        Adapters --> Dispatcher["Dynamic Round-Robin Dispatcher"]
+    subgraph NetworkLayer ["2. Combinational Net & AIMD Auto-Tuner"]
+        NetMgr["NetworkManager (Win32 IP Helper / psutil)"] --> Enum["Enumerate Active Adapters"]
+        Enum --> Adapters["Active Adapters (Wi-Fi, USB 5G, Ethernet) or System Default"]
+        Adapters --> AIMD["AIMD Marginal-Gain Tuner (up to 24 sockets)"]
+        AIMD --> Dispatcher["Dynamic Queue Dispatcher"]
     end
 
-    subgraph ResolutionLayer [3. Target Resolvers]
+    subgraph ResolutionLayer ["3. Target Resolvers & DNS"]
         Queue --> Dispatcher
-        Dispatcher -->|fuckingfast.co| FFRes["FuckingFastResolver (Chrome JA4 Impersonation)"]
-        Dispatcher -->|datanodes.to| DNRes["DataNodesResolver (op=download2 / Real-Debrid)"]
-        Dispatcher -->|Generic / Direct| GenRes["GenericResolver (PixelDrain / MediaFire)"]
+        Dispatcher -->|fuckingfast.co| FFRes["FuckingFastResolver (TLS Profile Rotation)"]
+        Dispatcher -->|filekeeper.net| FKRes["FileKeeperResolver (0s/Timer op=download2)"]
+        Dispatcher -->|datanodes.to| DNRes["DataNodesResolver (GET 302 / Turnstile Gate)"]
+        Dispatcher -->|Generic / RD| GenRes["Generic & Real-Debrid Resolver"]
+        DNS["CachedStripedDnsResolver (60s TTL, IPv4/Edge Rotation)"] --> Workers
     end
 
-    subgraph DownloadCore [4. Resumable Range Engine]
-        FFRes & DNRes & GenRes --> Worker["Async Worker (Bound to Adapter IP)"]
-        Worker --> RangeCheck["Inspect existing bytes in .part file"]
-        RangeCheck --> HTTPStream["HTTP 206 Partial Content Stream"]
-        HTTPStream --> Disk[".part File Sparse Streaming"]
-        Disk --> Finalize["Rename .part to final filename"]
+    subgraph DownloadCore ["4. Pull-Based Chunk Engine & DiskWriterActor"]
+        FFRes & FKRes & DNRes & GenRes --> Workers["Keep-Alive Worker Pool (ChunkWorkQueue + Bisect)"]
+        Workers -->|"TCP_NODELAY + 2MB SO_RCVBUF (HTTP 206)"| DiskActor["DiskWriterActor (ph-disk-writer: 16 MiB Coalescing)"]
+        DiskActor --> Disk[".part Sparse Extents"]
+        DiskActor -->|"O(1) Tail Add"| Journal["IntervalJournal -> ph-sqlite-writer (WAL)"]
+        Disk --> Finalize["Flush & Rename to Final File"]
     end
 
-    subgraph Telemetry [5. Real-Time Telemetry & UI]
-        HTTPStream --> WS["WebSocket Broadcaster (300ms intervals)"]
-        WS --> UI["Modern Glassmorphism Web Dashboard"]
+    subgraph Telemetry ["5. Real-Time Telemetry & UI"]
+        Workers --> TelStream["Telemetry Snapshot (300ms WebSocket / Tauri Event)"]
+        TelStream --> UI["Svelte 5 Desktop App / FastAPI Web Dashboard"]
     end
 
-    subgraph PostProcessing [6. Archive Validation & Extraction]
+    subgraph PostProcessing ["6. Serialized Archive Verification & Extraction"]
         Finalize --> SeqValidator["Multi-Part Sequence Validator"]
-        SeqValidator -->|All parts 1..N complete| SevenZip["7z.exe -mmt=on Background Unpacker"]
-        SevenZip --> GameDir["Extracted Game Folder"]
+        SeqValidator -->|"All parts 1..N complete"| ExtractLock["Extraction Semaphore (1 concurrent)"]
+        ExtractLock --> Unpacker["7-Zip (-mmt=on) or WinRAR / UnRAR"]
+        Unpacker --> GameDir["Extracted Output Folder"]
     end
 ```
 
@@ -95,29 +99,28 @@ session = requests.AsyncSession(
 - **Dynamic Load Balancing**: Slower connections (e.g. 5 MB/s Wi-Fi) download fewer parts; faster connections (e.g. 20 MB/s 5G USB) pull more parts from the queue.
 - **Session Safety**: Each file part is resolved and downloaded on the *same* network interface, preventing CDN token IP-mismatch errors (`403 Forbidden`).
 
-### 3.3 TurboBond: Intelligent Scheduling & Work-Stealing Engine
+### 3.3 TurboBond: AIMD Scaling, ChunkWorkQueue & Active Work-Stealing
 
-#### 1. EWMA Bandwidth Tracking
+#### 1. EWMA Bandwidth Tracking & Ultra-Slow Filter
 Each interface's throughput is continuously updated using an Exponentially Weighted Moving Average with factor $\alpha = 0.35$:
 $$\text{EWMA}_{t} = \alpha \cdot \text{Speed}_{\text{instant}} + (1 - \alpha) \cdot \text{EWMA}_{t-1}$$
+Secondary adapters measuring `< 10%` of the fastest adapter (when fastest `>= 2 MB/s`) are isolated cleanly to `1` slot so slow tethers never drag fast fiber/5G streams.
 
-#### 2. Proportional Adaptive Quotas & Anti-429 Clamping
-Instead of naive round-robin, concurrency slots are dynamically allocated proportionally to measured EWMA speeds, clamped by a per-interface connection cap (e.g., maximum 3 streams per unique public IP):
-$$\text{Quota}_i = \text{clamp}\left(1, \, \text{Cap}_i, \, \text{round}\left(S_{\text{total}} \cdot \frac{\text{EWMA}_i}{\sum_j \text{EWMA}_j}\right)\right)$$
-Because each adapter routes through a separate public IP (e.g. home broadband vs. cellular 5G), hoster rate-limit counters are completely isolated, enabling safe multi-fold speed multipliers.
+#### 2. AIMD Marginal-Gain Probing & Reset-Guard
+Rather than trapping clean connections at low socket counts when a hoster shapes per-connection speed (e.g., ~`0.5 MB/s` per TCP stream), the Auto-Tuner:
+- Starts healthy solo adapters at `8`–`12` sockets (`4`–`6` per adapter when bonded).
+- Samples aggregate throughput every **4 seconds**: if speed improves by `>= 10%` with zero stream errors, **Additive Increase** steps budget up (`+2` sockets up to **24 sockets/adapter**) until marginal gain drops `< 4%` (line-rate knee saturation).
+- On HTTP `429`/503, TCP resets, timeouts, or unexpected `HTTP 200` on range requests, **Reset-Guard** applies **Multiplicative Decrease** (halves AIMD bonus and increases penalty up to `10`), recovering gradually across clean completions.
+- When `auto_tune` is disabled, `apply_auto_tune()` allocates adapter caps proportionally from the user's manual `max_concurrency * segments_per_file` budget instead of overriding them.
 
-#### 3. Autonomous Straggler Work-Stealing (Hand-Off)
-When high-speed connections finish their queue, an autonomous watchdog detects when a fast adapter has idle capacity while a slow adapter is still grinding through a large file part ($>50\text{ MB}$ remaining and $\text{Speed}_{\text{fast}} \ge 2.0 \times \text{Speed}_{\text{slow}}$). The watchdog:
-1. Checkpoints and closes the existing stream on the slow adapter.
-2. Hands off the task to the fast adapter.
-3. Resumes the remaining bytes immediately using HTTP Range headers on the high-speed interface.
-
-#### 4. Pipelined Background Pre-Resolving
-To eliminate latency between sequential parts, an asynchronous lookahead worker pre-resolves upcoming download tokens and direct URLs 5 tasks ahead in the background. When an active slot frees up, the download stream starts with zero DNS/HTMX round-trip latency.
+#### 3. Pull-Based `ChunkWorkQueue` & Continuous Active Work-Stealing
+- Large files (`>= 64 MiB`) are split into `24 MiB` slice work items queued in `pending_chunks` and processed by persistent HTTP/1.1 Keep-Alive workers with `CachedStripedDnsResolver` (`60s` cache + round-robin CDN edge-IP striping), `TCP_NODELAY`, and `2 MB` `SO_RCVBUF`.
+- Tail segments and dynamic AIMD socket expansions pull queued slices first, then bisect the remaining bytes of the largest **active** worker (`try_bisect_straggler` gates strictly on `active_count()`, never stopping prematurely after earlier slices finish).
+- **JIT Token Cache Invalidation & Pre-Resolving**: Background pre-resolving prepares upcoming URLs while failed/expired signed CDN transfers automatically evict cached URLs before retry.
 
 ---
 
-## 4. Range Resuming Protocol & Lifecycle
+## 4. Storage Pipeline, Journals & Lifecycle
 
 Downloads transition through the following state machine:
 
@@ -126,24 +129,20 @@ stateDiagram-v2
     [*] --> QUEUED
     QUEUED --> RESOLVING: Worker Allocated
     RESOLVING --> DOWNLOADING: Direct Link Obtained
-    RESOLVING --> FAILED: Link Invalid / Expired
+    RESOLVING --> FAILED: Dead 404 / Turnstile CAPTCHA / CF Challenge
     DOWNLOADING --> PAUSED: User Paused
     PAUSED --> QUEUED: User Resumed
-    DOWNLOADING --> QUEUED: Network Glitch (Retry 1..3)
-    DOWNLOADING --> FAILED: Retries Exceeded (3/3)
-    DOWNLOADING --> COMPLETED: Stream Finished (100%)
+    DOWNLOADING --> QUEUED: Transient Error (JIT Token Refresh + Auto-Retry)
+    DOWNLOADING --> FAILED: Retries Exceeded
+    DOWNLOADING --> COMPLETED: Coalesced Flush + Journal 100%
     COMPLETED --> [*]
 ```
 
-### 4.1 `.part` File Resumption Mechanics
-1. Target filename: `<dest_dir>/<filename>.part`.
-2. Inspect `os.path.getsize(part_filepath)`:
-   - If `existing_bytes > 0`, send header: `Range: bytes={existing_bytes}-`
-3. Response Handling:
-   - **HTTP 206 Partial Content**: Append to `.part` file in `'ab'` mode. Update `downloaded_bytes = existing_bytes`.
-   - **HTTP 200 OK**: Server does not support Range requests; truncate and restart from offset 0 in `'wb'` mode.
-   - **HTTP 416 Range Not Satisfiable**: File is already 100% downloaded on disk; finalize and mark `COMPLETED`.
-4. Upon stream completion: Rename `<filename>.part` to final `<filename>`.
+### 4.1 Zero-Stall `DiskWriterActor` & Multi-Segment Resume
+1. **Preallocation**: Desktop creates `<filename>.part` with `FSCTL_SET_SPARSE` (Windows) or `set_len` (Linux/Unix) to prevent synchronous OS zero-fill stalls during parallel offset writes.
+2. **Sequential Coalescing Writer (`ph-disk-writer`)**: Network workers push completed `2 MiB`–`4 MiB` buffers onto a bounded channel (`DiskWriterActor`), which sorts pending chunks by offset and merges adjacent buffers into up to **`16 MiB` contiguous writes** via `PositionalWriter::write_at`, drastically reducing NTFS sparse fragment counts and never stalling TCP socket reads.
+3. **`O(1)` `IntervalJournal` & Background SQLite WAL (`ph-sqlite-writer`)**: Committed disk writes immediately update sorted disjoint `[start, end]` intervals (`O(1)` tail append fast-path) and enqueue coalesced updates onto a dedicated background SQLite persistence thread so Tokio network tasks never block on disk/WAL commits.
+4. **Crash Recovery**: On restart, intervals reload from SQLite (`task_intervals`) or recover directly from OS allocated extents (`FSCTL_QUERY_ALLOCATED_RANGES` / `lseek(SEEK_DATA)`). Web Edition tracks sparse `.part.meta` range journals.
 
 ---
 
@@ -151,20 +150,18 @@ stateDiagram-v2
 
 The `ArchiveExtractor` monitors completed tasks using regular expressions:
 - `^(?P<prefix>.+?)[_\.-]part(?P<idx>\d+)\.(?P<ext>rar|exe)$`
-- `^(?P<prefix>.+?)\.part(?P<idx>\d+)\.(?P<ext>rar)$`
-- `^(?P<prefix>.+?)\.(?:7z|rar)\.(?P<idx>\d{3})$`
+- `^(?P<prefix>.+?)\.(?P<ext>7z|rar)\.(?P<idx>\d{3})$`
+- `^(?P<prefix>.+?)\.r(?P<idx>\d{2})$`
+- `^(?P<prefix>fg)[_\.-](?P<idx>\d+)\.(?P<ext>bin)$`
 
-### Sequence Verification
-For a detected prefix (e.g. `Phantom_Blade_Zero_-_fitgirl-repacks.site_-_part`):
-1. Collect all detected indices: $\{1, 2, \dots, N\}$.
-2. Completeness condition:
-   $$\text{len}(\text{indices}) == N \quad \land \quad \min(\text{indices}) \in \{0, 1\} \quad \land \quad \forall i \in \text{indices}: \text{task}[i].\text{status} == \text{COMPLETED}$$
-3. When condition is met and `auto_extract` is enabled:
-   Selects **7-Zip** (`7z`/`7zz`/`7za`) or falls back automatically to **UnRAR / WinRAR** (`UnRAR.exe` / `WinRAR.exe -ibck` / `unrar`):
-   ```cmd
-   # 7-Zip
-   7z.exe x -y -p- -mmt=on -bsp1 -o"<destination_dir>\<prefix>" "<destination_dir>\<first_part.rar>"
-   # UnRAR / WinRAR fallback
-   UnRAR.exe x -o+ -y -p- "<destination_dir>\<first_part.rar>" "<destination_dir>\<prefix>\"
-   ```
+### Sequence Verification & Serialized Unpacking
+For a detected sequence $\{1, \dots, N\}$ (or $\{0, \dots, N\}$):
+$$\text{len}(\text{indices}) == (\max - \min + 1) \quad \land \quad \min(\text{indices}) \in \{0, 1\} \quad \land \quad \forall i \in \text{indices}: \text{task}[i].\text{status} == \text{COMPLETED}$$
+When `auto_extract` is enabled, jobs acquire a serialization lock (`Semaphore::new(1)`) so multiple completed sets never thrash disk I/O concurrently, verify sufficient free disk space in the target directory, and invoke **7-Zip** or fall back automatically to **UnRAR / WinRAR**:
+```cmd
+# 7-Zip
+7z.exe x -y -p- -mmt=on -bsp1 -o"<output_dir>\<prefix>" "<destination_dir>\<first_part>"
+# UnRAR / WinRAR fallback
+UnRAR.exe x -o+ -y -p- "<destination_dir>\<first_part>" "<output_dir>\<prefix>\"
+```
 
